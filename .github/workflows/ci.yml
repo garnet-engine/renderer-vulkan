@@ -40,4 +40,4 @@ jobs:
         run: make -C shaders
 
       - name: Run specs
-        run: xvfb-run -a crystal spec
+        run: xvfb-run -a env CRYSTAL_PATH="src:$(crystal env CRYSTAL_PATH)" crystal spec
