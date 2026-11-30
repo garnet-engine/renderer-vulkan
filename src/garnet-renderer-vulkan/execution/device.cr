@@ -1,0 +1,457 @@
+module Garnet::Vulkan::Execution
+  class Device
+    getter? closed = false
+    @passes = {} of Graphics::ColorFormat => V::RenderPass
+    @pipelines = {} of Tuple(Graphics::ColorFormat, Graphics::DirectBlend) => V::Pipeline
+    @family = 0_u32
+    @properties = V::PhysicalDeviceProperties.new
+    @memory = V::PhysicalDeviceMemoryProperties.new
+    @active : V::CommandBuffer?
+    @framebuffer : V::Framebuffer?
+    @active_output : Texture?
+    @active_format = Graphics::ColorFormat::RGBA8
+    @descriptors = [] of V::DescriptorPool
+    @descriptor_used = 0
+    @owner = Thread.current
+    @surface : V::SurfaceKHR?
+    @samplers_2d = {} of Graphics::Sampler => V::Sampler
+    # Whether RGBA8 UNORM / sRGB images support linear blits, which mip
+    # generation needs; without them the chain is built on the CPU.
+    @blit_mipmaps = {false, false}
+    # The device's maxSamplerAnisotropy when samplerAnisotropy is enabled, else 1.
+    getter max_anisotropy = 1_f32
+    # :nodoc:
+    # Builds mip chains on the CPU even where blits are supported (tests).
+    property cpu_mipmaps = false
+
+    {% for name, type in {instance: V::Instance, handle: V::Device, physical: V::PhysicalDevice, queue: V::Queue, pool: V::CommandPool, pass: V::RenderPass, bindings: V::DescriptorSetLayout, layout: V::PipelineLayout, nearest: V::Sampler, linear: V::Sampler} %}
+      @{{name.id}} : ::{{type}}?
+      def {{name.id}} : ::{{type}}
+        @{{name.id}}.not_nil!
+      end
+    {% end %}
+
+    def initialize
+      setup_instance([] of String)
+      setup_device
+    rescue error
+      close
+      raise error
+    end
+
+    def self.for_surface(extensions : Array(String), & : V::Instance -> V::SurfaceKHR) : Device
+      new(extensions) { |instance| yield instance }
+    end
+
+    private def initialize(extensions : Array(String), & : V::Instance -> V::SurfaceKHR)
+      setup_instance(extensions)
+      @surface = yield instance
+      setup_device
+    rescue error
+      close
+      raise error
+    end
+
+    def device_name : String
+      check
+      @properties.device_name
+    end
+
+    def upload_buffer(bytes : Bytes) : Buffer
+      check
+      staging = allocate_buffer(bytes.size.to_u64, VK::BUFFER_USAGE_TRANSFER_SRC_BIT, host: true)
+      copy_host(staging, bytes, write: true)
+      output = allocate_buffer(bytes.size.to_u64, VK::BUFFER_USAGE_TRANSFER_DST_BIT | VK::BUFFER_USAGE_VERTEX_BUFFER_BIT | VK::BUFFER_USAGE_INDEX_BUFFER_BIT)
+      command do |cmd|
+        cmd.copy_buffer(staging.handle, output.handle, [V::BufferCopy.new(size: bytes.size.to_u64)])
+        barrier = V::MemoryBarrier.new(src_access_mask: VK::ACCESS_TRANSFER_WRITE_BIT, dst_access_mask: VK::ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK::ACCESS_INDEX_READ_BIT)
+        cmd.pipeline_barrier(VK::PIPELINE_STAGE_TRANSFER_BIT, VK::PIPELINE_STAGE_VERTEX_INPUT_BIT, 0_u32, [barrier], [] of V::BufferMemoryBarrier, [] of V::ImageMemoryBarrier)
+      end
+      output
+    end
+
+    # Uploads level 0 and, with *levels* > 1, fills the rest of the chain.
+    def upload_texture(width : Int32, height : Int32, srgb : Bool, bytes : Bytes, levels = 1) : Texture
+      check
+      raise ArgumentError.new("Pixel extent mismatch") unless bytes.size.to_i64 == width.to_i64 * height * 4
+      output = allocate_texture(width, height, srgb, target: false, levels: levels)
+      begin
+        staging = stage_levels(output, srgb, bytes)
+        command do |cmd|
+          image_barrier(cmd, output, VK::IMAGE_LAYOUT_UNDEFINED, VK::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0_u32, VK::ACCESS_TRANSFER_WRITE_BIT, VK::PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK::PIPELINE_STAGE_TRANSFER_BIT)
+          write_levels(cmd, output, srgb, staging)
+        end
+      rescue error
+        output.close
+        raise error
+      end
+      output
+    end
+
+    def dynamic_texture(width : Int32, height : Int32, srgb : Bool, levels = 1) : Texture
+      check
+      output = allocate_texture(width, height, srgb, target: false, levels: levels)
+      command do |cmd|
+        image_barrier(cmd, output, VK::IMAGE_LAYOUT_UNDEFINED, VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+          0_u32, VK::ACCESS_SHADER_READ_BIT, VK::PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+          VK::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK::PIPELINE_STAGE_VERTEX_SHADER_BIT)
+      end
+      output
+    end
+
+    def copy_dynamic(texture : Texture, srgb : Bool) : Texture
+      check_resource(texture)
+      raise Graphics::Error.new("Texture copy during a render pass") if @active
+      output = allocate_texture(texture.width, texture.height, srgb, target: false)
+      shader = VK::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK::PIPELINE_STAGE_VERTEX_SHADER_BIT
+      transfer = VK::PIPELINE_STAGE_TRANSFER_BIT
+      read = VK::IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+      write = VK::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+      sample = VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+      command do |cmd|
+        image_barrier(cmd, texture, sample, read, VK::ACCESS_SHADER_READ_BIT, VK::ACCESS_TRANSFER_READ_BIT, shader, transfer)
+        image_barrier(cmd, output, VK::IMAGE_LAYOUT_UNDEFINED, write, 0_u32, VK::ACCESS_TRANSFER_WRITE_BIT, VK::PIPELINE_STAGE_TOP_OF_PIPE_BIT, transfer)
+        region = image_copy(texture)
+        copy = V::ImageCopy.new(src_subresource: region.image_subresource, dst_subresource: region.image_subresource, extent: region.image_extent)
+        cmd.copy_image(texture.handle, read, output.handle, write, [copy])
+        image_barrier(cmd, texture, read, sample, VK::ACCESS_TRANSFER_READ_BIT, VK::ACCESS_SHADER_READ_BIT, transfer, shader)
+        image_barrier(cmd, output, write, sample, VK::ACCESS_TRANSFER_WRITE_BIT, VK::ACCESS_SHADER_READ_BIT, transfer, shader)
+      end
+      output
+    end
+
+    def update_texture(texture : Texture, bytes : Bytes, x : Int32, y : Int32, width : Int32, height : Int32, srgb = false) : Nil
+      check_resource(texture)
+      raise Graphics::Error.new("Texture update during a render pass") if @active
+      if texture.levels > 1
+        # Mipmapped textures are replaced whole and regenerate their chain.
+        unless x == 0 && y == 0 && width == texture.width && height == texture.height
+          raise ArgumentError.new("Mipmapped textures update their whole extent")
+        end
+        staging = stage_levels(texture, srgb, bytes)
+        command do |cmd|
+          image_barrier(cmd, texture, VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK::ACCESS_SHADER_READ_BIT, VK::ACCESS_TRANSFER_WRITE_BIT, VK::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK::PIPELINE_STAGE_VERTEX_SHADER_BIT, VK::PIPELINE_STAGE_TRANSFER_BIT)
+          write_levels(cmd, texture, srgb, staging)
+        end
+        return
+      end
+      staging = allocate_buffer(bytes.size.to_u64, VK::BUFFER_USAGE_TRANSFER_SRC_BIT, host: true)
+      copy_host(staging, bytes, write: true)
+      shader = VK::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK::PIPELINE_STAGE_VERTEX_SHADER_BIT
+      command do |cmd|
+        image_barrier(cmd, texture, VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+          VK::ACCESS_SHADER_READ_BIT, VK::ACCESS_TRANSFER_WRITE_BIT, shader, VK::PIPELINE_STAGE_TRANSFER_BIT)
+        cmd.copy_buffer_to_image(staging.handle, texture.handle, VK::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, [image_copy(x, y, width, height)])
+        image_barrier(cmd, texture, VK::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+          VK::ACCESS_TRANSFER_WRITE_BIT, VK::ACCESS_SHADER_READ_BIT, VK::PIPELINE_STAGE_TRANSFER_BIT, shader)
+      end
+    end
+
+    def begin_render(width : Int32, height : Int32, destination : Texture? = nil, *, format = Graphics::ColorFormat::RGBA8) : Texture
+      check
+      raise Graphics::Error.new("Render already active") if @active
+      if destination
+        check_resource(destination)
+        raise ArgumentError.new("Render destination extent mismatch") unless destination.width == width && destination.height == height
+      end
+      render_pass = pass_2d(format)
+      output = destination || allocate_texture(width, height, false, target: true, hdr: format.hdr?)
+      framebuffer = handle.create_framebuffer(V::FramebufferCreateInfo.new(render_pass: render_pass, attachments: [output.view], width: width.to_u32, height: height.to_u32, layers: 1_u32))
+      cmd = start_command
+      @active, @active_output, @framebuffer, @active_format = cmd, output, framebuffer, format
+      area = V::Rect2D.new(extent: V::Extent2D.new(width: width.to_u32, height: height.to_u32))
+      cmd.begin_render_pass(V::RenderPassBeginInfo.new(render_pass: render_pass, framebuffer: framebuffer, render_area: area, clear_values: [V::ClearValue.new]), VK::SUBPASS_CONTENTS_INLINE)
+      cmd.bind_pipeline(VK::PIPELINE_BIND_POINT_GRAPHICS, pipeline_2d(format, Graphics::DirectBlend::SourceOver))
+      cmd.set_viewport(0_u32, [V::Viewport.new(width: width.to_f32, height: height.to_f32, max_depth: 1_f32)])
+      cmd.set_scissor(0_u32, [area])
+      output
+    rescue error
+      abort_render
+      raise error
+    end
+
+    def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, params : Array(Float32), sampler : Graphics::Sampler, mask : Texture? = nil, paint_params : Array(Float32) = Array(Float32).new(140, 0_f32), *, vertex_tint : Texture, blend = Graphics::DirectBlend::SourceOver)
+      check
+      cmd = @active || raise Graphics::Error.new("No active render pass")
+      raise ArgumentError.new("Expected 28 draw and 140 paint parameters") unless params.size == 28 && paint_params.size == 140
+      [positions, uvs, indices, texture].each { |resource| check_resource(resource) }
+      raise ArgumentError.new("Cannot sample the active render target") if @active_output.try(&.same?(texture))
+      if @descriptors.empty? || @descriptor_used == 256
+        size = V::DescriptorPoolSize.new(type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 768_u32)
+        @descriptors << handle.create_descriptor_pool(V::DescriptorPoolCreateInfo.new(max_sets: 256_u32, pool_sizes: [size, V::DescriptorPoolSize.new(type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptor_count: 256_u32)]))
+        @descriptor_used = 0
+      end
+      set = handle.allocate_descriptor_sets(V::DescriptorSetAllocateInfo.new(descriptor_pool: @descriptors.last, set_layouts: [bindings])).first
+      @descriptor_used += 1
+      image = V::DescriptorImageInfo.new(sampler: sampler_2d(sampler), image_view: texture.view, image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+      write = V::WriteDescriptorSet.new(dst_set: set, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [image])
+      check_resource(mask) if mask
+      coverage = V::DescriptorImageInfo.new(sampler: self.linear, image_view: (mask || texture).view, image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+      mask_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: 1_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [coverage])
+      paint = IO::Memory.new
+      paint_params.each { |value| paint.write_bytes(value, IO::ByteFormat::SystemEndian) }
+      buffer = allocate_buffer(paint.size.to_u64, VK::BUFFER_USAGE_UNIFORM_BUFFER_BIT, host: true)
+      copy_host(buffer, paint.to_slice, write: true)
+      paint_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: 2_u32, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        buffer_info: [V::DescriptorBufferInfo.new(buffer: buffer.handle, range: paint.size.to_u64)])
+      tint_info = V::DescriptorImageInfo.new(sampler: nearest, image_view: vertex_tint.view, image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+      tint_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: 3_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [tint_info])
+      cmd.bind_pipeline(VK::PIPELINE_BIND_POINT_GRAPHICS, pipeline_2d(@active_format, blend))
+      handle.update_descriptor_sets([write, mask_write, paint_write, tint_write], [] of V::CopyDescriptorSet)
+
+      cmd.bind_descriptor_sets(VK::PIPELINE_BIND_POINT_GRAPHICS, layout, 0_u32, [set], [] of UInt32)
+      cmd.bind_vertex_buffers(0_u32, [positions.handle, uvs.handle], [0_u64, 0_u64])
+      cmd.bind_index_buffer(indices.handle, 0_u64, VK::INDEX_TYPE_UINT32)
+      data = IO::Memory.new
+      params.each { |value| data.write_bytes(value, IO::ByteFormat::SystemEndian) }
+      cmd.push_constants(layout, VK::SHADER_STAGE_VERTEX_BIT | VK::SHADER_STAGE_FRAGMENT_BIT, 0_u32, data.to_slice)
+      cmd.draw_indexed(count, 1_u32, 0_u32, 0, 0_u32)
+    end
+
+    def end_render
+      check
+      cmd = @active || raise Graphics::Error.new("No active render pass")
+      cmd.end_render_pass
+      complete(cmd)
+    ensure
+      abort_render
+    end
+
+    def abort_render
+      check
+      @active = nil
+      @framebuffer = nil
+      @descriptors.clear
+      @descriptor_used = 0
+      @active_output = nil
+    end
+
+    def readback(texture : Texture) : Bytes
+      check_resource(texture)
+      raise Graphics::Error.new("Readback during a render pass") if @active
+      bytes = Bytes.new(texture.width * texture.height * 4)
+      staging = allocate_buffer(bytes.size.to_u64, VK::BUFFER_USAGE_TRANSFER_DST_BIT, host: true)
+      command do |cmd|
+        image_barrier(cmd, texture, VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK::IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK::ACCESS_SHADER_READ_BIT, VK::ACCESS_TRANSFER_READ_BIT, VK::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK::PIPELINE_STAGE_VERTEX_SHADER_BIT, VK::PIPELINE_STAGE_TRANSFER_BIT)
+        cmd.copy_image_to_buffer(texture.handle, VK::IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging.handle, [image_copy(texture)])
+        image_barrier(cmd, texture, VK::IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK::ACCESS_TRANSFER_READ_BIT, VK::ACCESS_SHADER_READ_BIT, VK::PIPELINE_STAGE_TRANSFER_BIT, VK::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK::PIPELINE_STAGE_VERTEX_SHADER_BIT)
+      end
+      copy_host(staging, bytes, write: false)
+      bytes
+    end
+
+    def collect
+      check
+      queue.poll
+      # Destroy wrappers whose finalizers deferred to this owner thread.
+      ::Vulkan.run_deferred_releases
+    end
+
+    def close
+      return if closed?
+      check
+      @handle.try(&.wait_idle)
+      abort_render
+      close_surface
+      close_3d
+      # Drop ownership; native wrappers order destruction through parent references.
+      @pipelines.clear
+      @passes.clear
+      @layout = nil
+      @bindings = nil
+      @pass = nil
+      @nearest = nil
+      @linear = nil
+      @samplers_2d.clear
+      @pool = nil
+      @queue = nil
+      @handle = nil
+      @physical = nil
+      # Surface lifetime must end before its host window is destroyed.
+      @surface.try(&.release)
+      @surface = nil
+      @instance = nil
+      @closed = true
+      # The device is idle and unowned: wrappers collected from now on may
+      # release on whichever thread finalizes them.
+      ::Vulkan.retire_deferred_releases
+    end
+
+    private def check
+      raise Graphics::ClosedError.new("Vulkan device is closed") if closed?
+      raise Graphics::Error.new("Vulkan device used outside owner thread") unless Thread.current == @owner
+    end
+
+    private def check_resource(resource : Resource)
+      check
+      raise Graphics::IncompatibleDevice.new("Resource belongs to another or closed Vulkan device") unless resource.device.same?(self) && !resource.closed?
+    end
+
+    private def memory_type(bits : UInt32, flags : UInt32) : UInt32
+      @memory.memory_type_count.times do |i|
+        return i if bits & (1_u32 << i) != 0 && @memory.memory_types[i].property_flags & flags == flags
+      end
+      raise Graphics::BackendError.new("Required Vulkan memory type unavailable")
+    end
+
+    private def allocate_memory(req : V::MemoryRequirements, flags : UInt32) : V::DeviceMemory
+      handle.allocate_memory(V::MemoryAllocateInfo.new(allocation_size: req.size, memory_type_index: memory_type(req.memory_type_bits, flags)))
+    end
+
+    private def allocate_buffer(size : UInt64, usage : UInt32, host = false) : Buffer
+      raise ArgumentError.new("Buffer extent must be positive") if size == 0
+      buffer = handle.create_buffer(V::BufferCreateInfo.new(size: size, usage: usage, sharing_mode: VK::SHARING_MODE_EXCLUSIVE))
+      flags = host ? VK::MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK::MEMORY_PROPERTY_HOST_COHERENT_BIT : VK::MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+      memory = allocate_memory(handle.get_buffer_memory_requirements(buffer), flags)
+      handle.bind_buffer_memory(buffer, memory, 0_u64)
+      Buffer.new(self, buffer, memory, size)
+    end
+
+    private def allocate_texture(width : Int32, height : Int32, srgb : Bool, target : Bool, *, hdr = false, levels = 1) : Texture
+      maximum = ::Math.min(16384_u32, @properties.limits.max_image_dimension2_d)
+      raise ArgumentError.new("Texture extent exceeds Vulkan device/profile limit") if width <= 0 || height <= 0 || width.to_u32 > maximum || height.to_u32 > maximum
+      format = hdr ? VK::FORMAT_R16G16B16A16_SFLOAT : srgb ? VK::FORMAT_R8G8B8A8_SRGB : VK::FORMAT_R8G8B8A8_UNORM
+      usage = VK::IMAGE_USAGE_SAMPLED_BIT | VK::IMAGE_USAGE_TRANSFER_SRC_BIT | VK::IMAGE_USAGE_TRANSFER_DST_BIT
+      usage |= VK::IMAGE_USAGE_COLOR_ATTACHMENT_BIT if target
+      image = handle.create_image(V::ImageCreateInfo.new(image_type: VK::IMAGE_TYPE_2D, format: format,
+        extent: V::Extent3D.new(width: width.to_u32, height: height.to_u32, depth: 1_u32), mip_levels: levels.to_u32, array_layers: 1_u32,
+        samples: VK::SAMPLE_COUNT_1_BIT, tiling: VK::IMAGE_TILING_OPTIMAL, usage: usage, sharing_mode: VK::SHARING_MODE_EXCLUSIVE, initial_layout: VK::IMAGE_LAYOUT_UNDEFINED))
+      memory = allocate_memory(handle.get_image_memory_requirements(image), VK::MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+      handle.bind_image_memory(image, memory, 0_u64)
+      view = handle.create_image_view(V::ImageViewCreateInfo.new(image: image, view_type: VK::IMAGE_VIEW_TYPE_2D, format: format, subresource_range: color_range(levels)))
+      Texture.new(self, image, view, memory, width, height, levels)
+    end
+
+    private def color_range(levels = 1, base = 0)
+      V::ImageSubresourceRange.new(aspect_mask: VK::IMAGE_ASPECT_COLOR_BIT, base_mip_level: base.to_u32, level_count: levels.to_u32, layer_count: 1_u32)
+    end
+
+    # Staging for a whole-image upload of *texture*: level 0 alone when the
+    # GPU blits the chain, otherwise every level built by `Graphics::MipChain`.
+    private def stage_levels(texture : Texture, srgb : Bool, bytes : Bytes) : Buffer
+      levels = [bytes]
+      levels.concat(Graphics::MipChain.generate(bytes, texture.width, texture.height, srgb)) if texture.levels > 1 && !blit_mipmaps?(srgb)
+      staging = allocate_buffer(levels.sum(&.size).to_u64, VK::BUFFER_USAGE_TRANSFER_SRC_BIT, host: true)
+      mapping = handle.map_memory(staging.memory, levels.sum(&.size))
+      begin
+        joined = Bytes.new(levels.sum(&.size))
+        offset = 0
+        levels.each { |level| joined[offset, level.size].copy_from(level); offset += level.size }
+        mapping.write(joined)
+      ensure
+        mapping.close
+      end
+      staging
+    end
+
+    private def blit_mipmaps?(srgb : Bool) : Bool
+      !cpu_mipmaps && @blit_mipmaps[srgb ? 1 : 0]
+    end
+
+    # Records the copy of *staging* (from `stage_levels`) into *texture*,
+    # whose levels are all in TRANSFER_DST_OPTIMAL, then generates any
+    # missing levels with a blit chain and leaves every level
+    # SHADER_READ_ONLY_OPTIMAL.
+    private def write_levels(cmd, texture : Texture, srgb : Bool, staging : Buffer) : Nil
+      shader = VK::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK::PIPELINE_STAGE_VERTEX_SHADER_BIT
+      transfer = VK::PIPELINE_STAGE_TRANSFER_BIT
+      dst = VK::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+      src = VK::IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+      read = VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+      if texture.levels == 1 || !blit_mipmaps?(srgb)
+        offset = 0_u64
+        copies = Array(V::BufferImageCopy).new(texture.levels) do |level|
+          w, h = {texture.width >> level, 1}.max, {texture.height >> level, 1}.max
+          copy = V::BufferImageCopy.new(buffer_offset: offset,
+            image_subresource: V::ImageSubresourceLayers.new(aspect_mask: VK::IMAGE_ASPECT_COLOR_BIT, mip_level: level.to_u32, layer_count: 1_u32),
+            image_extent: V::Extent3D.new(width: w.to_u32, height: h.to_u32, depth: 1_u32))
+          offset += (w * h * 4).to_u64
+          copy
+        end
+        cmd.copy_buffer_to_image(staging.handle, texture.handle, dst, copies)
+        image_barrier(cmd, texture, dst, read, VK::ACCESS_TRANSFER_WRITE_BIT, VK::ACCESS_SHADER_READ_BIT, transfer, shader)
+        return
+      end
+      cmd.copy_buffer_to_image(staging.handle, texture.handle, dst, [image_copy(texture)])
+      (1...texture.levels).each do |level|
+        # Level - 1 is complete: read it, then hand it to the shaders.
+        level_barrier(cmd, texture, level - 1, dst, src, VK::ACCESS_TRANSFER_WRITE_BIT, VK::ACCESS_TRANSFER_READ_BIT, transfer, transfer)
+        sw, sh = {texture.width >> (level - 1), 1}.max, {texture.height >> (level - 1), 1}.max
+        dw, dh = {texture.width >> level, 1}.max, {texture.height >> level, 1}.max
+        blit = V::ImageBlit.new(
+          src_subresource: V::ImageSubresourceLayers.new(aspect_mask: VK::IMAGE_ASPECT_COLOR_BIT, mip_level: (level - 1).to_u32, layer_count: 1_u32),
+          src_offsets: [V::Offset3D.new, V::Offset3D.new(x: sw, y: sh, z: 1)],
+          dst_subresource: V::ImageSubresourceLayers.new(aspect_mask: VK::IMAGE_ASPECT_COLOR_BIT, mip_level: level.to_u32, layer_count: 1_u32),
+          dst_offsets: [V::Offset3D.new, V::Offset3D.new(x: dw, y: dh, z: 1)])
+        # Linear blits of sRGB images decode, filter and re-encode.
+        cmd.blit_image(texture.handle, src, texture.handle, dst, [blit], VK::FILTER_LINEAR)
+        level_barrier(cmd, texture, level - 1, src, read, VK::ACCESS_TRANSFER_READ_BIT, VK::ACCESS_SHADER_READ_BIT, transfer, shader)
+      end
+      level_barrier(cmd, texture, texture.levels - 1, dst, read, VK::ACCESS_TRANSFER_WRITE_BIT, VK::ACCESS_SHADER_READ_BIT, transfer, shader)
+    end
+
+    private def level_barrier(cmd, texture, level, old, next_layout, src, dst, src_stage, dst_stage)
+      barrier = V::ImageMemoryBarrier.new(src_access_mask: src, dst_access_mask: dst, old_layout: old, new_layout: next_layout,
+        src_queue_family_index: VK::QUEUE_FAMILY_IGNORED, dst_queue_family_index: VK::QUEUE_FAMILY_IGNORED, image: texture.handle, subresource_range: color_range(1, level))
+      cmd.pipeline_barrier(src_stage, dst_stage, 0_u32, [] of V::MemoryBarrier, [] of V::BufferMemoryBarrier, [barrier])
+    end
+
+    # Clamp-to-edge sampler for 2D draws. Mip levels and anisotropy only
+    # apply when the caller passes them for a mipmapped texture.
+    private def sampler_2d(settings : Graphics::Sampler) : V::Sampler
+      return settings.filter.linear? ? linear : nearest if settings.mip.none? && settings.anisotropy == 1
+      @samplers_2d[settings] ||= begin
+        filter = settings.filter.linear? ? VK::FILTER_LINEAR : VK::FILTER_NEAREST
+        anisotropy = settings.anisotropy.to_f32.clamp(1_f32, @max_anisotropy)
+        handle.create_sampler(V::SamplerCreateInfo.new(min_filter: filter, mag_filter: filter, mipmap_mode: mipmap_mode(settings.mip),
+          address_mode_u: VK::SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, address_mode_v: VK::SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, address_mode_w: VK::SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+          anisotropy_enable: anisotropy > 1 ? 1_u32 : 0_u32, max_anisotropy: anisotropy, max_lod: settings.mip.none? ? 0_f32 : Graphics::Sampler3D::MAX_LOD))
+      end
+    end
+
+    private def mipmap_mode(mip : Graphics::MipFilter) : Int32
+      mip.linear? ? VK::SAMPLER_MIPMAP_MODE_LINEAR : VK::SAMPLER_MIPMAP_MODE_NEAREST
+    end
+
+    private def image_copy(texture : Texture)
+      image_copy(0, 0, texture.width, texture.height)
+    end
+
+    private def image_copy(x : Int32, y : Int32, width : Int32, height : Int32)
+      V::BufferImageCopy.new(image_subresource: V::ImageSubresourceLayers.new(aspect_mask: VK::IMAGE_ASPECT_COLOR_BIT, layer_count: 1_u32),
+        image_offset: V::Offset3D.new(x: x, y: y), image_extent: V::Extent3D.new(width: width.to_u32, height: height.to_u32, depth: 1_u32))
+    end
+
+    private def start_command : V::CommandBuffer
+      cmd = handle.allocate_command_buffers(V::CommandBufferAllocateInfo.new(command_pool: pool, level: VK::COMMAND_BUFFER_LEVEL_PRIMARY, command_buffer_count: 1_u32)).first
+      cmd.begin_recording(V::CommandBufferBeginInfo.new(flags: VK::COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT))
+      cmd
+    end
+
+    private def command(&)
+      cmd = start_command
+      yield cmd
+      complete(cmd)
+    end
+
+    private def complete(cmd : V::CommandBuffer)
+      cmd.end_recording
+      queue.submit([V::SubmitInfo.new(command_buffers: [cmd])])
+      queue.wait_idle
+    end
+
+    private def image_barrier(cmd, texture, old, next_layout, src, dst, src_stage, dst_stage)
+      barrier = V::ImageMemoryBarrier.new(src_access_mask: src, dst_access_mask: dst, old_layout: old, new_layout: next_layout,
+        src_queue_family_index: VK::QUEUE_FAMILY_IGNORED, dst_queue_family_index: VK::QUEUE_FAMILY_IGNORED, image: texture.handle, subresource_range: color_range(texture.levels))
+      cmd.pipeline_barrier(src_stage, dst_stage, 0_u32, [] of V::MemoryBarrier, [] of V::BufferMemoryBarrier, [barrier])
+    end
+
+    private def copy_host(buffer : Buffer, bytes : Bytes, write : Bool)
+      mapping = handle.map_memory(buffer.memory, bytes.size)
+      write ? mapping.write(bytes) : bytes.copy_from(mapping.read)
+    ensure
+      mapping.try(&.close)
+    end
+  end
+end

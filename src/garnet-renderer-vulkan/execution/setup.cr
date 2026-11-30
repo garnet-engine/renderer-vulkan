@@ -1,0 +1,170 @@
+module Garnet::Vulkan::Execution
+  class Device
+    private def setup_instance(requested : Array(String))
+      available = V.enumerate_instance_extension_properties.map(&.extension_name)
+      requested.each { |name| raise Graphics::BackendError.new("Missing Vulkan instance extension: #{name}") unless available.includes?(name) }
+      extensions = requested.dup
+      flags = 0_u32
+      if available.includes?("VK_KHR_portability_enumeration")
+        extensions << "VK_KHR_portability_enumeration" unless extensions.includes?("VK_KHR_portability_enumeration")
+        flags = VK::INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+      end
+      app = V::ApplicationInfo.new(application_name: "Crystal Vulkan", api_version: (1_u32 << 22) | (1_u32 << 12))
+      @instance = V.create_instance(V::InstanceCreateInfo.new(application_info: app, flags: flags, enabled_extension_names: extensions))
+    end
+
+    private def setup_device
+      instance.physical_devices.each do |candidate|
+        props = candidate.get_properties
+        next if props.api_version < (1_u32 << 22) | (1_u32 << 12)
+        candidate.queue_families.each_with_index do |family, index|
+          next if family.queue_flags & VK::QUEUE_GRAPHICS_BIT == 0
+          if surface = @surface
+            next if candidate.get_surface_support_khr(index.to_u32, surface) == 0
+          end
+          @physical = candidate
+          @family = index.to_u32
+          break
+        end
+        break if @physical
+      end
+      raise Graphics::BackendError.new("No Vulkan 1.1 graphics device available") unless @physical
+      @properties = physical.get_properties
+      @memory = physical.get_memory_properties
+      [VK::FORMAT_R8G8B8A8_UNORM, VK::FORMAT_R8G8B8A8_SRGB].each do |format|
+        properties = physical.get_format_properties(format)
+        required = VK::FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK::FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK::FORMAT_FEATURE_TRANSFER_SRC_BIT | VK::FORMAT_FEATURE_TRANSFER_DST_BIT
+        required |= VK::FORMAT_FEATURE_BLIT_SRC_BIT if @surface
+        required |= VK::FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK::FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT if format == VK::FORMAT_R8G8B8A8_UNORM
+        raise Graphics::BackendError.new("Vulkan device lacks the RGBA8 graphics profile") unless properties.optimal_tiling_features & required == required
+      end
+      blit = VK::FORMAT_FEATURE_BLIT_SRC_BIT | VK::FORMAT_FEATURE_BLIT_DST_BIT | VK::FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+      @blit_mipmaps = {VK::FORMAT_R8G8B8A8_UNORM, VK::FORMAT_R8G8B8A8_SRGB}.map do |format|
+        physical.get_format_properties(format).optimal_tiling_features & blit == blit
+      end
+      features = nil.as(V::PhysicalDeviceFeatures?)
+      if physical.get_features.sampler_anisotropy != 0
+        features = V::PhysicalDeviceFeatures.new(sampler_anisotropy: 1_u32)
+        @max_anisotropy = {@properties.limits.max_sampler_anisotropy, 1_f32}.max
+      end
+      available = physical.extension_properties.map(&.extension_name)
+      extensions = [] of String
+      extensions << "VK_KHR_portability_subset" if available.includes?("VK_KHR_portability_subset")
+      if @surface
+        raise Graphics::BackendError.new("Vulkan device lacks swapchains") unless available.includes?("VK_KHR_swapchain")
+        extensions << "VK_KHR_swapchain"
+      end
+      queue_info = V::DeviceQueueCreateInfo.new(queue_family_index: @family, queue_priorities: [1_f32])
+      @handle = physical.create_device(V::DeviceCreateInfo.new(queue_create_infos: [queue_info], enabled_extension_names: extensions, enabled_features: features))
+      @queue = handle.queue(@family)
+      @pool = handle.create_command_pool(V::CommandPoolCreateInfo.new(queue_family_index: @family, flags: VK::COMMAND_POOL_CREATE_TRANSIENT_BIT))
+      setup_pipeline
+      sampler = V::SamplerCreateInfo.new(min_filter: VK::FILTER_NEAREST, mag_filter: VK::FILTER_NEAREST, mipmap_mode: VK::SAMPLER_MIPMAP_MODE_NEAREST,
+        address_mode_u: VK::SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, address_mode_v: VK::SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, address_mode_w: VK::SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)
+      @nearest = handle.create_sampler(sampler)
+      sampler.min_filter = sampler.mag_filter = VK::FILTER_LINEAR
+      @linear = handle.create_sampler(sampler)
+    end
+
+    private def shader_module(bytes : Bytes) : V::ShaderModule
+      words = Array(UInt32).new(bytes.size // 4) { |i| IO::ByteFormat::LittleEndian.decode(UInt32, bytes[i * 4, 4]) }
+      handle.create_shader_module(V::ShaderModuleCreateInfo.new(code: words))
+    end
+
+    private def make_2d_pass(format : Graphics::ColorFormat) : V::RenderPass
+      native = format.hdr? ? VK::FORMAT_R16G16B16A16_SFLOAT : VK::FORMAT_R8G8B8A8_UNORM
+      if format.hdr?
+        required = VK::FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK::FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+                   VK::FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK::FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+        features = physical.get_format_properties(native).optimal_tiling_features
+        raise ArgumentError.new("Vulkan device lacks blendable RGBA16F targets") unless features & required == required
+      end
+      attachment = V::AttachmentDescription.new(format: native, samples: VK::SAMPLE_COUNT_1_BIT,
+        load_op: VK::ATTACHMENT_LOAD_OP_CLEAR, store_op: VK::ATTACHMENT_STORE_OP_STORE,
+        stencil_load_op: VK::ATTACHMENT_LOAD_OP_DONT_CARE, stencil_store_op: VK::ATTACHMENT_STORE_OP_DONT_CARE,
+        initial_layout: VK::IMAGE_LAYOUT_UNDEFINED, final_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+      reference = V::AttachmentReference.new(layout: VK::IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+      subpass = V::SubpassDescription.new(pipeline_bind_point: VK::PIPELINE_BIND_POINT_GRAPHICS,
+        color_attachments: [reference])
+      deps = [
+        V::SubpassDependency.new(src_subpass: VK::SUBPASS_EXTERNAL, dst_subpass: 0_u32,
+          src_stage_mask: VK::PIPELINE_STAGE_TOP_OF_PIPE_BIT, dst_stage_mask: VK::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+          dst_access_mask: VK::ACCESS_COLOR_ATTACHMENT_WRITE_BIT),
+        V::SubpassDependency.new(src_subpass: 0_u32, dst_subpass: VK::SUBPASS_EXTERNAL,
+          src_stage_mask: VK::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+          dst_stage_mask: VK::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK::PIPELINE_STAGE_VERTEX_SHADER_BIT | VK::PIPELINE_STAGE_TRANSFER_BIT,
+          src_access_mask: VK::ACCESS_COLOR_ATTACHMENT_WRITE_BIT, dst_access_mask: VK::ACCESS_SHADER_READ_BIT | VK::ACCESS_TRANSFER_READ_BIT),
+      ]
+      handle.create_render_pass(V::RenderPassCreateInfo.new(attachments: [attachment], subpasses: [subpass], dependencies: deps))
+    end
+
+    private def pass_2d(format : Graphics::ColorFormat) : V::RenderPass
+      @passes[format] ||= make_2d_pass(format)
+    end
+
+    private def pipeline_2d(format : Graphics::ColorFormat, mode : Graphics::DirectBlend) : V::Pipeline
+      @pipelines[{format, mode}]? || begin
+        setup_2d_pipelines(format)
+        @pipelines[{format, mode}]
+      end
+    end
+
+    private def setup_2d_pipelines(format : Graphics::ColorFormat) : Nil
+      render_pass = pass_2d(format)
+      vertex = shader_module({{ read_file("#{__DIR__}/../../../shaders/shader.vert.spv") }}.to_slice)
+      fragment = shader_module({{ read_file("#{__DIR__}/../../../shaders/shader.frag.spv") }}.to_slice)
+      stages = [
+        V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_VERTEX_BIT, module: vertex, name: "main"),
+        V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_FRAGMENT_BIT, module: fragment, name: "main"),
+      ]
+      vb = [
+        V::VertexInputBindingDescription.new(binding: 0_u32, stride: 8_u32, input_rate: VK::VERTEX_INPUT_RATE_VERTEX),
+        V::VertexInputBindingDescription.new(binding: 1_u32, stride: 8_u32, input_rate: VK::VERTEX_INPUT_RATE_VERTEX),
+      ]
+      va = [
+        V::VertexInputAttributeDescription.new(location: 0_u32, binding: 0_u32, format: VK::FORMAT_R32G32_SFLOAT),
+        V::VertexInputAttributeDescription.new(location: 1_u32, binding: 1_u32, format: VK::FORMAT_R32G32_SFLOAT),
+      ]
+      input = V::PipelineVertexInputStateCreateInfo.new(vertex_binding_descriptions: vb,
+        vertex_attribute_descriptions: va)
+      assembly = V::PipelineInputAssemblyStateCreateInfo.new(topology: VK::PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
+      viewport = V::PipelineViewportStateCreateInfo.new(viewport_count: 1_u32, scissor_count: 1_u32)
+      raster = V::PipelineRasterizationStateCreateInfo.new(polygon_mode: VK::POLYGON_MODE_FILL, cull_mode: VK::CULL_MODE_NONE, front_face: VK::FRONT_FACE_COUNTER_CLOCKWISE, line_width: 1_f32)
+      samples = V::PipelineMultisampleStateCreateInfo.new(rasterization_samples: VK::SAMPLE_COUNT_1_BIT)
+      blend = V::PipelineColorBlendAttachmentState.new(blend_enable: 1_u32,
+        src_color_blend_factor: VK::BLEND_FACTOR_ONE, src_alpha_blend_factor: VK::BLEND_FACTOR_ONE,
+        dst_color_blend_factor: VK::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, dst_alpha_blend_factor: VK::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        color_blend_op: VK::BLEND_OP_ADD, alpha_blend_op: VK::BLEND_OP_ADD, color_write_mask: 15_u32)
+      blending = V::PipelineColorBlendStateCreateInfo.new(attachments: [blend])
+      states = [VK::DYNAMIC_STATE_VIEWPORT, VK::DYNAMIC_STATE_SCISSOR]
+      dynamic = V::PipelineDynamicStateCreateInfo.new(dynamic_states: states)
+      pipeline = V::GraphicsPipelineCreateInfo.new(stages: stages, vertex_input_state: input,
+        input_assembly_state: assembly, viewport_state: viewport, rasterization_state: raster,
+        multisample_state: samples, color_blend_state: blending, dynamic_state: dynamic,
+        layout: self.layout, render_pass: render_pass)
+      Graphics::DirectBlend.each do |mode|
+        blend.src_color_blend_factor = mode.multiply? ? VK::BLEND_FACTOR_DST_COLOR : VK::BLEND_FACTOR_ONE
+        blend.dst_color_blend_factor = case mode
+                                       when .additive? then VK::BLEND_FACTOR_ONE
+                                       when .screen?   then VK::BLEND_FACTOR_ONE_MINUS_SRC_COLOR
+                                       else                 VK::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
+                                       end
+        blend.dst_alpha_blend_factor = mode.additive? ? VK::BLEND_FACTOR_ONE : VK::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
+        pipeline.color_blend_state = V::PipelineColorBlendStateCreateInfo.new(attachments: [blend])
+        @pipelines[{format, mode}] = handle.create_graphics_pipelines([pipeline]).first
+      end
+    end
+
+    private def setup_pipeline
+      @pass = pass_2d(Graphics::ColorFormat::RGBA8)
+      binding = V::DescriptorSetLayoutBinding.new(descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_FRAGMENT_BIT)
+      bindings = V::DescriptorSetLayoutCreateInfo.new(bindings: [V::DescriptorSetLayoutBinding.new(binding: 3_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_VERTEX_BIT), V::DescriptorSetLayoutBinding.new(binding: 2_u32, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_FRAGMENT_BIT), binding, V::DescriptorSetLayoutBinding.new(binding: 1_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_FRAGMENT_BIT)])
+      @bindings = handle.create_descriptor_set_layout(bindings)
+      push = V::PushConstantRange.new(stage_flags: VK::SHADER_STAGE_VERTEX_BIT | VK::SHADER_STAGE_FRAGMENT_BIT, size: 112_u32)
+      layout = V::PipelineLayoutCreateInfo.new(set_layouts: [self.bindings], push_constant_ranges: [push])
+      @layout = handle.create_pipeline_layout(layout)
+      setup_2d_pipelines(Graphics::ColorFormat::RGBA8)
+    end
+  end
+end

@@ -1,0 +1,159 @@
+require "spec"
+require "../src/garnet-renderer-vulkan"
+require "garnet-graphics-testing"
+
+alias G = Garnet::Graphics
+
+class CountedSource < Garnet::Content::Source
+  getter opens = 0
+  getter readers = [] of IO
+
+  def open : IO
+    @opens += 1
+    io = IO::Memory.new(Bytes[255, 0, 0, 128], false)
+    @readers << io
+    io
+  end
+end
+
+def pixel(image, x, y)
+  values = image.pixels.to_a
+  values[(y * image.width + x) * 4, 4]
+end
+
+describe Garnet::Vulkan::Renderer do
+  it "builds the same mip chain on the CPU as with blits when blits are unavailable" do
+    renderer = Garnet::Vulkan::Renderer.new
+    begin
+      size = 256
+      m = Garnet::Math::Mat4
+      {G::ColorSpace::Linear, G::ColorSpace::SRGB}.each do |space|
+        results = {false, true}.map do |cpu|
+          renderer.cpu_mipmaps = cpu
+          bytes = Bytes.new(size * size * 4) { |i| i % 4 == 3 || (i // 4 % size + i // 4 // size).even? ? 255_u8 : 0_u8 }
+          texture = G::Texture.new(G::Image.new(size, size, bytes, color_space: space), mipmaps: true)
+          renderer.prepare(texture).levels.should eq(9)
+          draw = G::Draw3D.new(G::Mesh3D::PLANE, m.identity.translate(-1_f32, 1_f32, -2_f32).scale(2_f32, 2_f32, 1_f32),
+            material: G::Material3D.new(texture: texture, sampler: G::Sampler3D.trilinear, unlit: true))
+          image = renderer.readback(renderer.render(G::Frame3D.new([draw], m.orthographic(2_f32, 2_f32, 0.1_f32, 10_f32), G::RenderTarget.new(12, 12))))
+          Array(Int32).new(144) { |i| image.pixels[i * 4].to_i }
+        end
+        results[1].each_with_index { |value, i| value.should be_close(results[0][i], 2) }
+        results[1].each { |value| value.should be_close(128, 3) }
+      end
+      renderer.max_anisotropy.should be >= 1
+    ensure
+      renderer.close
+    end
+  end
+
+  it "uploads a StreamingTexture's latest published pixels once per revision" do
+    renderer = Garnet::Vulkan::Renderer.new
+    begin
+      stream = G::StreamingTexture.new(1, 1, color_space: G::ColorSpace::Linear)
+      target = G::RenderTarget.new(4, 4)
+      stream.update(Bytes[255, 0, 0, 255])
+      first = renderer.render([G::Draw.new(Garnet::Graphics::Testing.quad, G::Material.new(stream.region))], target)
+      pixel(renderer.readback(first), 2, 2).should eq([255_u8, 0_u8, 0_u8, 255_u8])
+      native = renderer.prepare(stream.texture)
+      native.stream_revision.should eq(stream.revision)
+      stream.write { |pixels| pixels.copy_from(Bytes[0, 255, 0, 255]) }
+      second = renderer.render([G::Draw.new(Garnet::Graphics::Testing.quad, G::Material.new(stream.region))], target)
+      pixel(renderer.readback(second), 2, 2).should eq([0_u8, 255_u8, 0_u8, 255_u8])
+      renderer.prepare(stream.texture).should be(native)
+      renderer.cached_texture_count.should be > 0
+    ensure
+      renderer.close
+    end
+  end
+
+  it "prepares once, releases readers and retains native output across eviction" do
+    renderer = Garnet::Vulkan::Renderer.new
+    begin
+      source = CountedSource.new
+      info = G::ImageInfo.new(1, 1, color_space: G::ColorSpace::Linear)
+      texture = G::Texture.new(G::TextureResource.new(info, source, G::RGBA8Decoder.new(info)))
+      source.opens.should eq(0)
+      native = texture.to_gpu(renderer)
+      texture.to_gpu(renderer).same?(native).should be_true
+      source.opens.should eq(1)
+      source.readers.all?(&.closed?).should be_true
+      draw = G::Draw.new(Garnet::Graphics::Testing.quad, G::Material.new(G::TextureRegion.new(texture)))
+      output = renderer.render([draw], G::RenderTarget.new(8, 8))
+      output.resource.source.should be_a(G::NativeTextureSource)
+      pixel(renderer.readback(output), 4, 4).should eq([128_u8, 0_u8, 0_u8, 128_u8])
+      held = output.to_gpu(renderer)
+      renderer.evict
+      output.to_gpu(renderer).same?(held).should be_true
+      reused = renderer.render([G::Draw.new(Garnet::Graphics::Testing.quad, G::Material.new(G::TextureRegion.new(output)))], G::RenderTarget.new(8, 8))
+      pixel(renderer.readback(reused), 4, 4).should eq([128_u8, 0_u8, 0_u8, 128_u8])
+      blank = renderer.render([] of G::Draw, G::RenderTarget.new(8, 8))
+      pixel(renderer.readback(blank), 4, 4).should eq([0_u8, 0_u8, 0_u8, 0_u8])
+      pixel(renderer.readback(output), 4, 4).should eq([128_u8, 0_u8, 0_u8, 128_u8])
+      renderer.collect
+      other = Garnet::Vulkan::Renderer.new
+      begin
+        expect_raises(G::IncompatibleDevice) { output.to_gpu(other) }
+      ensure
+        other.close
+      end
+    ensure
+      renderer.close
+    end
+    renderer.close
+    expect_raises(Exception, /closed/) { renderer.render([] of G::Draw, G::RenderTarget.new(1, 1)) }
+  end
+
+  it "shares unchanged mesh streams and respects padded top-left image rows" do
+    renderer = Garnet::Vulkan::Renderer.new
+    begin
+      image = G::Image.new(1, 2, Bytes[255, 0, 0, 255, 9, 9, 9, 9, 0, 0, 255, 255, 9, 9, 9, 9], row_stride: 8)
+      texture = G::Texture.new(image)
+      mesh = Garnet::Graphics::Testing.quad
+      draw = G::Draw.new(mesh, G::Material.new(G::TextureRegion.new(texture)))
+      result = renderer.readback(renderer.render([draw], G::RenderTarget.new(8, 8)))
+      pixel(result, 4, 0).should eq([255_u8, 0_u8, 0_u8, 255_u8])
+      pixel(result, 4, 7).should eq([0_u8, 0_u8, 255_u8, 255_u8])
+      renderer.cached_stream_count.should eq(3)
+      draw.mesh = mesh.with_positions(G::Stream(Float32).new(mesh.positions.map { |v| v * 0.5_f32 }))
+      result = renderer.readback(renderer.render([draw], G::RenderTarget.new(8, 8)))
+      pixel(result, 0, 0).should eq([0_u8, 0_u8, 0_u8, 0_u8])
+      renderer.cached_stream_count.should eq(4)
+    ensure
+      renderer.close
+    end
+  end
+end
+
+class TruncatedSource < Garnet::Content::Source
+  getter readers = [] of IO
+
+  def open : IO
+    io = IO::Memory.new(Bytes[1, 2], false)
+    @readers << io
+    io
+  end
+end
+
+describe "Vulkan failure recovery" do
+  it "closes failed readers, leaves no cached texture and accepts the next render" do
+    renderer = Garnet::Vulkan::Renderer.new
+    begin
+      source = TruncatedSource.new
+      info = G::ImageInfo.new(1, 1)
+      texture = G::Texture.new(G::TextureResource.new(info, source, G::RGBA8Decoder.new(info)))
+      expect_raises(IO::EOFError) { texture.to_gpu(renderer) }
+      source.readers.all?(&.closed?).should be_true
+      renderer.cached_texture_count.should eq(0)
+      expect_raises(Exception, /limit/) do
+        renderer.render([] of G::Draw, G::RenderTarget.new(16385, 1))
+      end
+      output = renderer.render([] of G::Draw, G::RenderTarget.new(2, 2))
+      pixel(renderer.readback(output), 0, 0).should eq([0_u8, 0_u8, 0_u8, 0_u8])
+      renderer.close
+      expect_raises(Exception, /closed/) { output.to_gpu(renderer) }
+    ensure
+      renderer.close
+    end
+  end
+end

@@ -1,0 +1,21 @@
+name: garnet-renderer-vulkan
+version: 0.1.0
+crystal: ">= 1.19.1"
+license: MIT
+description: Concrete Vulkan renderer for Garnet graphics
+scripts:
+  postinstall: make -C shaders
+dependencies:
+  garnet-jobs:
+    path: ../jobs
+  vulkan:
+    path: ../vulkan.cr
+  garnet-graphics:
+    path: ../graphics
+development_dependencies:
+  garnet-graphics-testing:
+    path: ../graphics-testing
+  garnet-renderer-gl:
+    path: ../renderer-gl
+  garnet-platform-glfw:
+    path: ../platform-glfw
