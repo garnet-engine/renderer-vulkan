@@ -7,15 +7,21 @@ scripts:
   postinstall: make -C shaders
 dependencies:
   garnet-jobs:
-    path: ../jobs
+    github: garnet-engine/jobs
+    branch: main
   vulkan:
-    path: ../vulkan.cr
+    github: garnet-engine/vulkan.cr
+    branch: main
   garnet-graphics:
-    path: ../graphics
+    github: garnet-engine/graphics
+    branch: main
 development_dependencies:
   garnet-graphics-testing:
-    path: ../graphics-testing
+    github: garnet-engine/graphics-testing
+    branch: main
   garnet-renderer-gl:
-    path: ../renderer-gl
+    github: garnet-engine/renderer-gl
+    branch: main
   garnet-platform-glfw:
-    path: ../platform-glfw
+    github: garnet-engine/platform-glfw
+    branch: main
