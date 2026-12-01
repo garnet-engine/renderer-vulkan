@@ -1,14 +1,13 @@
 module Garnet::Vulkan
   class Renderer
+    @uniforms_3d = Graphics::Mesh3DUniforms.new
+
     private def render_scene_3d(frame : Graphics::Frame3D) : Graphics::Texture
       check
       render_scope do
         shadow = frame.shadow
         shadow_image, bound, cascades = shadow_inputs_3d(frame)
         shadow_texture = prepare(shadow_image)
-        shadow_uniforms = (shadow.try(&.shader_transform) || Garnet::Math::Mat4.identity).to_a +
-                          [shadow.try(&.bias) || 0_f32, shadow.try(&.strength) || 0_f32,
-                           frame.output.value.to_f32, shadow.try(&.shader_mode) || 0_f32]
         edges = frame.edges if frame.output.color?
         ssao = frame.ssao if frame.output.color?
         batches = Graphics::DrawBatch3D.collect(resolve_draws_3d(frame))
@@ -16,23 +15,36 @@ module Garnet::Vulkan
         inv_vp = needs_scene_depth ? frame.inverse_view_projection : (frame.view_projection.inverse? || Garnet::Math::Mat4.identity)
         phases = (edges || ssao || needs_scene_depth) ? Graphics::DrawBatch3D.edge_phases(batches) : {batches, [] of Graphics::DrawBatch3D}
         split = phases[0].size
+        lighting = frame.environment.uniforms(frame.eye)
+        specular = prepare(frame.environment.specular_environment.try(&.texture) || Graphics::Drawing.white)
+        packer = @uniforms_3d.frame(view_projection: frame.view_projection, environment: lighting,
+          probe: frame.environment.diffuse_probe_uniforms, spots: frame.environment.spot_uniforms, bound_shadows: bound,
+          cascade_shadows: cascades, scene_env: frame.environment.scene_uniforms,
+          shadow_view: shadow.try(&.shader_transform) || Garnet::Math::Mat4.identity,
+          shadow: StaticArray[shadow.try(&.bias) || 0_f32, shadow.try(&.strength) || 0_f32, frame.output.value.to_f32, shadow.try(&.shader_mode) || 0_f32],
+          clip_plane: frame.clip_plane_uniform, inverse_view_projection: inv_vp, shadow_bottom_up: false)
+        target = frame.target
         draws = (phases[0] + phases[1]).map do |batch|
           draw = batch.draw
           mesh = draw.mesh
+          material = draw.material
           skin = draw.skin
-          joints = skin.try { |pose| upload(pose.binding.joints, @floats) } || @device.empty_skin_3d
-          weights = skin.try { |pose| upload(pose.binding.weights, @floats) } || @device.empty_skin_3d
-          {batch, upload(mesh.positions, @floats), upload(mesh.indices, @indices),
-           mesh.uvs.try { |data| upload(data, @floats) }, mesh.normals.try { |data| upload(data, @floats) },
-           prepare(draw.material.texture || Graphics::Drawing.white), joints, weights,
-           draw.material.physical_maps.map { |map| {prepare(map.try(&.texture) || Graphics::Drawing.white).handle,
-                                                    map.try(&.sampler) || Graphics::Sampler3D.new} }.to_a}
+          streams = StaticArray[upload(mesh.positions, @floats).as(Execution::Buffer?), mesh.uvs.try { |data| upload(data, @floats) },
+            mesh.normals.try { |data| upload(data, @floats) }, skin.try { |pose| upload(pose.binding.joints, @floats) },
+            skin.try { |pose| upload(pose.binding.weights, @floats) }, mesh.colors.try { |data| upload(data, @floats) }]
+          texture = prepare(material.texture || Graphics::Drawing.white)
+          map_flags = StaticArray(Float32, 4).new { |index| material.physical_maps[index] ? 1_f32 : 0_f32 }
+          block = packer.draw(batch, uvs: !mesh.uvs.nil?, normals: !mesh.normals.nil?, colors: !mesh.colors.nil?,
+            premultiplied: texture.info.alpha_mode.premultiplied?, base_bottom_up: false, map_flags: map_flags,
+            outline: StaticArray[frame.outline_pixels(material), 2_f32 / target.width, 2_f32 / target.height, material.outline_distance],
+            scene_depth_params: StaticArray[1_f32 / target.width, 1_f32 / target.height, material.soft_depth, -1_f32]).dup
+          program = frame.output.color? ? material.program : nil
+          parameters = program && material.parameters.try(&.bytes)
+          maps = material.physical_maps.map { |map| {prepare(map.try(&.texture) || Graphics::Drawing.white).handle,
+                                                     map.try(&.sampler) || Graphics::Sampler3D.new} }.to_a
+          {batch, block, parameters, streams, upload(mesh.indices, @indices), texture, maps, program}
         end
-        lighting = frame.environment.uniforms(frame.eye)
-        probe = frame.environment.diffuse_probe_uniforms
-        spots = frame.environment.spot_uniforms
-        scene_env = frame.environment.scene_uniforms
-        specular = prepare(frame.environment.specular_environment.try(&.texture) || Graphics::Drawing.white)
+        @device.zero_vertices_3d(draws.max_of? { |entry| entry[0].draw.mesh.vertex_count } || 1)
         handle = @device.render_3d(frame, draws.size, edges: !edges.nil?, ssao: !ssao.nil?, scene_depth: needs_scene_depth) do |command, descriptors, uniforms, phase|
           if phase == 3
             style = ssao.not_nil!
@@ -58,20 +70,12 @@ module Garnet::Vulkan
             end
             next
           end
-          draws.each_with_index do |(batch, positions, indices, uvs, normals, texture, joints, weights, maps), index|
+          draws.each_with_index do |(batch, block, parameters, streams, indices, texture, maps, program), index|
             next if (phase == 0) != (index < split)
-            @device.draw_3d(command, descriptors, uniforms, batch, frame.view_projection, positions, indices, uvs, normals,
-              texture.handle, texture.info.alpha_mode.premultiplied?, lighting, probe, spots, shadow_texture.handle, shadow_uniforms,
-              frame.output, joints, weights, maps, frame.target.format, specular.handle, bound,
-              {frame.outline_pixels(batch.draw.material), 2_f32 / frame.target.width, 2_f32 / frame.target.height,
-               batch.draw.material.outline_distance},
-              clip_plane: frame.clip_plane_uniform, flip_cull: frame.flip_cull?,
-              inverse_view_projection: inv_vp,
-              scene_depth_params: StaticArray[1_f32 / frame.target.width, 1_f32 / frame.target.height, batch.draw.material.soft_depth, -1_f32],
-              cascade_shadows: cascades, scene_env: scene_env)
+            @device.draw_3d(command, descriptors, uniforms, batch, block, parameters, streams, indices, texture.handle,
+              shadow_texture.handle, specular.handle, maps, frame.target.format, program, flip_cull: frame.flip_cull?)
           end
         end
-        target = frame.target
         info = Graphics::ImageInfo.new(target.width, target.height, color_space: Graphics::ColorSpace::Linear,
           alpha_mode: Graphics::AlphaMode::Premultiplied, format: target.format)
         texture(track(handle, info))

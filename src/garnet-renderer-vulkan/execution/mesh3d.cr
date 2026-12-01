@@ -5,9 +5,9 @@ module Garnet::Vulkan::Execution
     @bindings_3d : V::DescriptorSetLayout?
     @depth_3d : Texture?
     @scene_depth_3d : Texture?
-    @pipelines_3d = {} of Tuple(Graphics::ColorFormat, Graphics::Fragment3D?, Graphics::Alpha3D, Bool, Bool, Bool, Bool) => V::Pipeline
+    @pipelines_3d = {} of Tuple(Graphics::ColorFormat, Graphics::Fragment3D?, Graphics::Alpha3D, Bool, Bool, Bool) => V::Pipeline
     @samplers_3d = {} of Graphics::Sampler3D => V::Sampler
-    @empty_skin_3d : Buffer?
+    @zero_vertices_3d : Buffer?
     # Render passes of a frame with edge lines, by format and phase (see `#render_3d`).
     @edge_passes_3d = {} of Tuple(Graphics::ColorFormat, Int32) => V::RenderPass
     @edge_bindings_3d : V::DescriptorSetLayout?
@@ -20,8 +20,24 @@ module Garnet::Vulkan::Execution
     @ssao_blur_layout_3d : V::PipelineLayout?
     @ssao_blur_pipelines_3d = {} of Graphics::ColorFormat => V::Pipeline
 
-    def empty_skin_3d : Buffer
-      @empty_skin_3d ||= upload_buffer(Bytes.new(16, 0_u8))
+    # Bytes per vertex of each stream, by attribute location: position, UV,
+    # normal, joint indices, joint weights, color.
+    VERTEX_STRIDES_3D = {12_u32, 8_u32, 12_u32, 16_u32, 16_u32, 16_u32}
+    VERTEX_FORMATS_3D = {VK::FORMAT_R32G32B32_SFLOAT, VK::FORMAT_R32G32_SFLOAT, VK::FORMAT_R32G32B32_SFLOAT,
+                         VK::FORMAT_R32G32B32A32_SFLOAT, VK::FORMAT_R32G32B32A32_SFLOAT, VK::FORMAT_R32G32B32A32_SFLOAT}
+    PARAMETER_BINDING_3D = 9_u32
+    PHYSICAL_MAPS_3D     = {"metallicRoughnessMap", "normalMap", "occlusionMap", "emissiveMap"}
+
+    # A zero-filled vertex buffer at least *vertices* × 16 bytes long, which
+    # stands in for the streams a mesh lacks. Call it before recording a
+    # pass: growing replaces the buffer.
+    def zero_vertices_3d(vertices : Int32) : Buffer
+      needed = {vertices, 1}.max * 16
+      existing = @zero_vertices_3d
+      return existing if existing && existing.size >= needed
+      buffer = upload_buffer(Bytes.new(::Math.pw2ceil(needed)))
+      existing.try &.close
+      @zero_vertices_3d = buffer
     end
 
     # Encodes one 3D render pass, or with *edges* / *ssao* multiple passes:
@@ -69,7 +85,7 @@ module Garnet::Vulkan::Execution
       count = {batches.to_u32, 1_u32}.max + (edges ? 1_u32 : 0_u32) + (ssao ? 2_u32 : 0_u32)
       sizes = [
         V::DescriptorPoolSize.new(type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: count * 8),
-        V::DescriptorPoolSize.new(type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptor_count: count),
+        V::DescriptorPoolSize.new(type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptor_count: count * 2),
       ]
       descriptors = handle.create_descriptor_pool(V::DescriptorPoolCreateInfo.new(max_sets: count, pool_sizes: sizes))
       clear = frame.clear
@@ -290,74 +306,59 @@ module Garnet::Vulkan::Execution
       @ssao_3d = output
     end
 
+    # Draws *batch* with *block*, its packed Draw3D uniforms, and
+    # *parameters*, its material's parameter block. *streams* holds the
+    # vertex buffers by attribute location; `#zero_vertices_3d` stands in for
+    # missing ones.
     def draw_3d(cmd : V::CommandBuffer, descriptors : V::DescriptorPool, uniforms : Array(Buffer),
-                batch : Graphics::DrawBatch3D, view_projection : Garnet::Math::Mat4,
-                positions : Buffer, indices : Buffer, uvs : Buffer?, normals : Buffer?, texture : Texture, premultiplied : Bool,
-                lighting : Array(Float32), probe : Array(Float32), spots : Array(Float32), shadow : Texture, shadow_uniforms : Array(Float32), output : Graphics::Output3D,
-                joints : Buffer, weights : Buffer, maps : Array(Tuple(Texture, Graphics::Sampler3D)), format : Graphics::ColorFormat,
-                specular : Texture, bound_shadows : Array(Float32),
-                outline : Tuple(Float32, Float32, Float32, Float32) = {0_f32, 0_f32, 0_f32, 0_f32},
-                clip_plane : StaticArray(Float32, 4) = StaticArray[0_f32, 0_f32, 0_f32, 0_f32],
-                flip_cull : Bool = false,
-                inverse_view_projection : Garnet::Math::Mat4 = Garnet::Math::Mat4.identity,
-                scene_depth_params : StaticArray(Float32, 4) = StaticArray[0_f32, 0_f32, 0_f32, -1_f32],
-                cascade_shadows : Array(Float32) = Array(Float32).new(60, 0_f32),
-                scene_env : StaticArray(Float32, 8) = StaticArray(Float32, 8).new(0_f32)) : Nil
+                batch : Graphics::DrawBatch3D, block : Bytes, parameters : Bytes?, streams : StaticArray(Buffer?, 6),
+                indices : Buffer, texture : Texture, shadow : Texture, specular : Texture,
+                maps : Array(Tuple(Texture, Graphics::Sampler3D)), format : Graphics::ColorFormat,
+                program : Graphics::Fragment3D?, flip_cull : Bool = false) : Nil
       draw = batch.draw
       material = draw.material
       layout = @layout_3d.not_nil!
+      bindings = Graphics::Shaders::Mesh3D::BINDINGS
       set = handle.allocate_descriptor_sets(V::DescriptorSetAllocateInfo.new(descriptor_pool: descriptors,
         set_layouts: [@bindings_3d.not_nil!])).first
-      models = batch.transforms.flat_map(&.to_a)
-      models.concat(Array(Float32).new((Graphics::DrawBatch3D::MAX_INSTANCES - batch.size) * 16, 0_f32))
-      tint = material.tint
-      skin = draw.skin
-      palette = skin.try(&.packed_matrices) || [] of Float32
-      palette.concat(Array(Float32).new(Graphics::SkinPose3D::MAX_JOINTS * 16 - palette.size, 0_f32))
-      data = view_projection.to_a + models + [tint.red, tint.green, tint.blue, tint.alpha,
-                                              material.alpha.value.to_f32, material.cutoff, material.unlit? ? 1_f32 : 0_f32, 0_f32,
-                                              uvs ? 1_f32 : 0_f32, normals ? 1_f32 : 0_f32, premultiplied ? 1_f32 : 0_f32, skin ? 1_f32 : 0_f32] +
-             material.uv_transform.to_a + lighting + material.parameters.to_a + shadow_uniforms + palette + material.physical_uniforms.to_a + probe + spots + bound_shadows +
-             [outline[0], outline[1], outline[2], outline[3], clip_plane[0], clip_plane[1], clip_plane[2], clip_plane[3]] +
-             inverse_view_projection.to_a + scene_depth_params.to_a + cascade_shadows + scene_env.to_a
-      bytes = Bytes.new(data.to_unsafe.as(UInt8*), data.size * sizeof(Float32))
-      buffer = allocate_buffer(bytes.size.to_u64, VK::BUFFER_USAGE_UNIFORM_BUFFER_BIT, host: true)
-      uniforms << buffer
-      copy_host(buffer, bytes, write: true)
-      image = V::DescriptorImageInfo.new(sampler: sampler_3d(material.sampler.for_levels(texture.levels)), image_view: texture.view,
-        image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-      write = V::WriteDescriptorSet.new(dst_set: set, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [image])
-      shadow_image = V::DescriptorImageInfo.new(sampler: nearest, image_view: shadow.view, image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-      shadow_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: 1_u32,
-        descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [shadow_image])
-      uniform = V::WriteDescriptorSet.new(dst_set: set, dst_binding: 2_u32, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-        buffer_info: [V::DescriptorBufferInfo.new(buffer: buffer.handle, range: bytes.size.to_u64)])
-      specular_info = V::DescriptorImageInfo.new(sampler: sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat)),
-        image_view: specular.view, image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-      specular_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: 7_u32,
-        descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [specular_info])
-      scene_depth_info = V::DescriptorImageInfo.new(sampler: nearest, image_view: @scene_depth_3d.not_nil!.view,
-        image_layout: VK::IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
-      scene_depth_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: 8_u32,
-        descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [scene_depth_info])
-      writes = [write, shadow_write, uniform, specular_write, scene_depth_write]
+      writes = [
+        image_write_3d(set, bindings["base"], sampler_3d(material.sampler.for_levels(texture.levels)), texture.view),
+        image_write_3d(set, bindings["shadowImage"], nearest, shadow.view),
+        image_write_3d(set, bindings["specularImage"], sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat)), specular.view),
+        image_write_3d(set, bindings["sceneDepthImage"], nearest, @scene_depth_3d.not_nil!.view,
+          VK::IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL),
+        buffer_write_3d(set, bindings["draw"], block, uniforms),
+      ]
       maps.each_with_index do |(map, settings), index|
-        info = V::DescriptorImageInfo.new(sampler: sampler_3d(settings.for_levels(map.levels)), image_view: map.view,
-          image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-        writes << V::WriteDescriptorSet.new(dst_set: set, dst_binding: (index + 3).to_u32,
-          descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [info])
+        writes << image_write_3d(set, bindings[PHYSICAL_MAPS_3D[index]], sampler_3d(settings.for_levels(map.levels)), map.view)
       end
+      parameters.try { |values| writes << buffer_write_3d(set, PARAMETER_BINDING_3D, values, uniforms) }
       handle.update_descriptor_sets(writes, [] of V::CopyDescriptorSet)
-      program = output.color? ? material.program : nil
       alpha_key = material.alpha.translucent? ? material.alpha : Graphics::Alpha3D::Opaque
-      key = {format, program, alpha_key, material.depth_write?, material.double_sided?, !skin.nil?, flip_cull}
+      key = {format, program, alpha_key, material.depth_write?, material.double_sided?, flip_cull}
       setup_pipelines_3d(@passes_3d[format] ||= make_3d_pass(format), format, program, flip_cull) unless @pipelines_3d.has_key?(key)
       cmd.bind_pipeline(VK::PIPELINE_BIND_POINT_GRAPHICS, @pipelines_3d[key])
       cmd.bind_descriptor_sets(VK::PIPELINE_BIND_POINT_GRAPHICS, layout, 0_u32, [set], [] of UInt32)
-      cmd.bind_vertex_buffers(0_u32, [positions.handle, (uvs || positions).handle, (normals || positions).handle, joints.handle, weights.handle],
-        [0_u64, 0_u64, 0_u64, 0_u64, 0_u64])
+      zeros = @zero_vertices_3d || raise ArgumentError.new("Reserve zero vertices before drawing")
+      raise ArgumentError.new("Zero vertex buffer is smaller than the mesh") if zeros.size < draw.mesh.vertex_count * 16
+      cmd.bind_vertex_buffers(0_u32, streams.map { |stream| (stream || zeros).handle }.to_a, Array.new(6, 0_u64))
       cmd.bind_index_buffer(indices.handle, 0_u64, VK::INDEX_TYPE_UINT32)
       cmd.draw_indexed(draw.mesh.indices.size.to_u32, batch.size.to_u32, 0_u32, 0, 0_u32)
+    end
+
+    private def image_write_3d(set, binding : Int, sampler : V::Sampler, view, layout = VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) : V::WriteDescriptorSet
+      info = V::DescriptorImageInfo.new(sampler: sampler, image_view: view, image_layout: layout)
+      V::WriteDescriptorSet.new(dst_set: set, dst_binding: binding.to_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        image_info: [info])
+    end
+
+    # Uploads *bytes* to a host-visible uniform buffer released with the pass in *uniforms*.
+    private def buffer_write_3d(set, binding : Int, bytes : Bytes, uniforms : Array(Buffer)) : V::WriteDescriptorSet
+      buffer = allocate_buffer(bytes.size.to_u64, VK::BUFFER_USAGE_UNIFORM_BUFFER_BIT, host: true)
+      uniforms << buffer
+      copy_host(buffer, bytes, write: true)
+      V::WriteDescriptorSet.new(dst_set: set, dst_binding: binding.to_u32, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        buffer_info: [V::DescriptorBufferInfo.new(buffer: buffer.handle, range: bytes.size.to_u64)])
     end
 
     # The 3D render pass, or with *phase* 0, 1 or 2 one of the three passes
@@ -429,6 +430,8 @@ module Garnet::Vulkan::Execution
         bindings << V::DescriptorSetLayoutBinding.new(binding: binding, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
           descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_FRAGMENT_BIT)
       end
+      bindings << V::DescriptorSetLayoutBinding.new(binding: PARAMETER_BINDING_3D, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_FRAGMENT_BIT)
       @bindings_3d = handle.create_descriptor_set_layout(V::DescriptorSetLayoutCreateInfo.new(bindings: bindings))
       @layout_3d = handle.create_pipeline_layout(V::PipelineLayoutCreateInfo.new(set_layouts: [@bindings_3d.not_nil!]))
     rescue error
@@ -437,51 +440,46 @@ module Garnet::Vulkan::Execution
     end
 
     private def setup_pipelines_3d(pass, format : Graphics::ColorFormat, custom : Graphics::Fragment3D? = nil, flip_cull : Bool = false)
-      vertex = shader_module({{ read_file("#{__DIR__}/../../../shaders/mesh3d.vert.spv") }}.to_slice)
-      source = if custom
-                 custom.spirv || raise ArgumentError.new("Material requires a SPIR-V shader artifact")
-               else
-                 {{ read_file("#{__DIR__}/../../../shaders/mesh3d.frag.spv") }}.to_slice
-               end
-      fragment = shader_module(source)
-      stages = [V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_VERTEX_BIT, module: vertex, name: "main"),
-                V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_FRAGMENT_BIT, module: fragment, name: "main")]
-      formats = [VK::FORMAT_R32G32B32_SFLOAT, VK::FORMAT_R32G32_SFLOAT, VK::FORMAT_R32G32B32_SFLOAT,
-                 VK::FORMAT_R32G32B32A32_SFLOAT, VK::FORMAT_R32G32B32A32_SFLOAT]
-      va = formats.map_with_index { |format, i| V::VertexInputAttributeDescription.new(location: i.to_u32, binding: i.to_u32, format: format) }
+      vertex_entry = Graphics::Shaders::Mesh3D::MESH3D_VERTEX
+      vertex = shader_module(vertex_entry.spirv)
+      fragment, entry = if custom
+                          {custom.with_spirv { |spirv| shader_module(spirv) }, custom.name}
+                        else
+                          {shader_module(Graphics::Shaders::Mesh3D::MESH3D_FRAGMENT.spirv), Graphics::Shaders::Mesh3D::MESH3D_FRAGMENT.name}
+                        end
+      stages = [V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_VERTEX_BIT, module: vertex, name: vertex_entry.name),
+                V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_FRAGMENT_BIT, module: fragment, name: entry)]
+      va = VERTEX_FORMATS_3D.map_with_index { |format, i| V::VertexInputAttributeDescription.new(location: i.to_u32, binding: i.to_u32, format: format) }.to_a
+      vb = VERTEX_STRIDES_3D.map_with_index { |stride, i| V::VertexInputBindingDescription.new(binding: i.to_u32, stride: stride) }.to_a
+      input = V::PipelineVertexInputStateCreateInfo.new(vertex_binding_descriptions: vb, vertex_attribute_descriptions: va)
       assembly = V::PipelineInputAssemblyStateCreateInfo.new(topology: VK::PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
       viewport = V::PipelineViewportStateCreateInfo.new(viewport_count: 1_u32, scissor_count: 1_u32)
       samples = V::PipelineMultisampleStateCreateInfo.new(rasterization_samples: VK::SAMPLE_COUNT_1_BIT)
       dynamic = V::PipelineDynamicStateCreateInfo.new(dynamic_states: [VK::DYNAMIC_STATE_VIEWPORT, VK::DYNAMIC_STATE_SCISSOR])
-      builds = {} of Tuple(Graphics::ColorFormat, Graphics::Fragment3D?, Graphics::Alpha3D, Bool, Bool, Bool, Bool) => V::Pipeline
+      builds = {} of Tuple(Graphics::ColorFormat, Graphics::Fragment3D?, Graphics::Alpha3D, Bool, Bool, Bool) => V::Pipeline
       front_face = flip_cull ? VK::FRONT_FACE_CLOCKWISE : VK::FRONT_FACE_COUNTER_CLOCKWISE
-      {false, true}.each do |skin|
-        vb = [12_u32, 8_u32, 12_u32, skin ? 16_u32 : 0_u32, skin ? 16_u32 : 0_u32]
-          .map_with_index { |stride, i| V::VertexInputBindingDescription.new(binding: i.to_u32, stride: stride) }
-        input = V::PipelineVertexInputStateCreateInfo.new(vertex_binding_descriptions: vb, vertex_attribute_descriptions: va)
-        {Graphics::Alpha3D::Opaque, Graphics::Alpha3D::Blend, Graphics::Alpha3D::Additive}.each do |alpha_mode|
-          {false, true}.each do |depth_write|
-            {false, true}.each do |double_sided|
-              raster = V::PipelineRasterizationStateCreateInfo.new(polygon_mode: VK::POLYGON_MODE_FILL,
-                cull_mode: double_sided ? VK::CULL_MODE_NONE : VK::CULL_MODE_BACK_BIT, front_face: front_face, line_width: 1_f32)
-              depth = V::PipelineDepthStencilStateCreateInfo.new(depth_test_enable: 1_u32, depth_write_enable: depth_write ? 1_u32 : 0_u32, depth_compare_op: VK::COMPARE_OP_LESS)
-              blend_attachment = if alpha_mode.additive?
-                                   V::PipelineColorBlendAttachmentState.new(blend_enable: 1_u32,
-                                     src_color_blend_factor: VK::BLEND_FACTOR_ONE, src_alpha_blend_factor: VK::BLEND_FACTOR_ZERO,
-                                     dst_color_blend_factor: VK::BLEND_FACTOR_ONE, dst_alpha_blend_factor: VK::BLEND_FACTOR_ONE,
-                                     color_blend_op: VK::BLEND_OP_ADD, alpha_blend_op: VK::BLEND_OP_ADD, color_write_mask: 15_u32)
-                                 else
-                                   V::PipelineColorBlendAttachmentState.new(blend_enable: alpha_mode.blend? ? 1_u32 : 0_u32,
-                                     src_color_blend_factor: VK::BLEND_FACTOR_ONE, src_alpha_blend_factor: VK::BLEND_FACTOR_ONE,
-                                     dst_color_blend_factor: VK::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, dst_alpha_blend_factor: VK::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-                                     color_blend_op: VK::BLEND_OP_ADD, alpha_blend_op: VK::BLEND_OP_ADD, color_write_mask: 15_u32)
-                                 end
-              pipeline = V::GraphicsPipelineCreateInfo.new(stages: stages, vertex_input_state: input, input_assembly_state: assembly,
-                viewport_state: viewport, rasterization_state: raster, multisample_state: samples, depth_stencil_state: depth,
-                color_blend_state: V::PipelineColorBlendStateCreateInfo.new(attachments: [blend_attachment]), dynamic_state: dynamic,
-                layout: @layout_3d.not_nil!, render_pass: pass)
-              builds[{format, custom, alpha_mode, depth_write, double_sided, skin, flip_cull}] = handle.create_graphics_pipelines([pipeline]).first
-            end
+      {Graphics::Alpha3D::Opaque, Graphics::Alpha3D::Blend, Graphics::Alpha3D::Additive}.each do |alpha_mode|
+        {false, true}.each do |depth_write|
+          {false, true}.each do |double_sided|
+            raster = V::PipelineRasterizationStateCreateInfo.new(polygon_mode: VK::POLYGON_MODE_FILL,
+              cull_mode: double_sided ? VK::CULL_MODE_NONE : VK::CULL_MODE_BACK_BIT, front_face: front_face, line_width: 1_f32)
+            depth = V::PipelineDepthStencilStateCreateInfo.new(depth_test_enable: 1_u32, depth_write_enable: depth_write ? 1_u32 : 0_u32, depth_compare_op: VK::COMPARE_OP_LESS)
+            blend_attachment = if alpha_mode.additive?
+                                 V::PipelineColorBlendAttachmentState.new(blend_enable: 1_u32,
+                                   src_color_blend_factor: VK::BLEND_FACTOR_ONE, src_alpha_blend_factor: VK::BLEND_FACTOR_ZERO,
+                                   dst_color_blend_factor: VK::BLEND_FACTOR_ONE, dst_alpha_blend_factor: VK::BLEND_FACTOR_ONE,
+                                   color_blend_op: VK::BLEND_OP_ADD, alpha_blend_op: VK::BLEND_OP_ADD, color_write_mask: 15_u32)
+                               else
+                                 V::PipelineColorBlendAttachmentState.new(blend_enable: alpha_mode.blend? ? 1_u32 : 0_u32,
+                                   src_color_blend_factor: VK::BLEND_FACTOR_ONE, src_alpha_blend_factor: VK::BLEND_FACTOR_ONE,
+                                   dst_color_blend_factor: VK::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, dst_alpha_blend_factor: VK::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                                   color_blend_op: VK::BLEND_OP_ADD, alpha_blend_op: VK::BLEND_OP_ADD, color_write_mask: 15_u32)
+                               end
+            pipeline = V::GraphicsPipelineCreateInfo.new(stages: stages, vertex_input_state: input, input_assembly_state: assembly,
+              viewport_state: viewport, rasterization_state: raster, multisample_state: samples, depth_stencil_state: depth,
+              color_blend_state: V::PipelineColorBlendStateCreateInfo.new(attachments: [blend_attachment]), dynamic_state: dynamic,
+              layout: @layout_3d.not_nil!, render_pass: pass)
+            builds[{format, custom, alpha_mode, depth_write, double_sided, flip_cull}] = handle.create_graphics_pipelines([pipeline]).first
           end
         end
       end
@@ -608,8 +606,8 @@ module Garnet::Vulkan::Execution
       @ssao_blur_pipelines_3d.clear
       @ssao_blur_layout_3d = nil
       @ssao_blur_bindings_3d = nil
-      @empty_skin_3d.try &.close
-      @empty_skin_3d = nil
+      @zero_vertices_3d.try &.close
+      @zero_vertices_3d = nil
       @pipelines_3d.clear
       @samplers_3d.clear
       @passes_3d.clear
