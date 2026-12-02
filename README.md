@@ -23,6 +23,10 @@ The renderer is confined to its owner thread. Upload, rendering, readback and pr
 
 Requires Crystal 1.19.1+ and a Vulkan loader/driver. The 2D and 3D shaders are the SPIR-V that `garnet shaders build` generates into [graphics](../graphics/README.md#built-in-shader-programs) from one Slang source per program, so building needs no shader compiler. `scripts/check-vulkan gpu`, `parity` and `build` verify resources, compare all shared fixture channels against OpenGL within two byte levels, and build the window example. Run it with `GARNET_EXAMPLE_FRAMES=120 "${TMPDIR:-/tmp}/garnet-renderer-vulkan-example"`. Current hardware validation is macOS/MoltenVK; other OS, mobile and console targets are not yet validated.
 
+## 3D multisampling
+
+A `Frame3D` whose target has `RenderTarget#msaa` above 1 renders into multisampled color and `D32_SFLOAT` attachments, with pipelines and render passes built for that sample count. The last subpass resolves color into the returned image. When SSAO, edge lines or soft materials read depth, the opaque pass resolves depth (sample 0) into the single-sampled depth image they sample. That pass is created with `vkCreateRenderPass2` and `VkSubpassDescriptionDepthStencilResolve`, so it needs a Vulkan 1.2 device; the instance requests 1.2. On 1.1 devices, frames that read depth render single-sampled. Counts outside the device's `framebufferColorSampleCounts` and `framebufferDepthSampleCounts` are lowered to the largest supported one.
+
 ## Mixed composition
 
 This renderer also accepts `Graphics::Drawing`, including vector/mesh/image content, group opacity, alpha/luminance/inverted masks and viewport outputs. See [scene](../scene/README.md), [vector](../vector/README.md), and the [shared gallery](../graphics-testing/examples/composition.cr). Mask sampling and composition remain native GPU operations.

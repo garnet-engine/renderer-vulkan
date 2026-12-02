@@ -45,7 +45,9 @@ module Garnet::Vulkan
           {batch, block, parameters, streams, upload(mesh.indices, @indices), texture, maps, program}
         end
         @device.zero_vertices_3d(draws.max_of? { |entry| entry[0].draw.mesh.vertex_count } || 1)
-        handle = @device.render_3d(frame, draws.size, edges: !edges.nil?, ssao: !ssao.nil?, scene_depth: needs_scene_depth) do |command, descriptors, uniforms, phase|
+        samples = @device.supported_msaa_3d(frame.msaa, reads_depth: !edges.nil? || !ssao.nil? || needs_scene_depth)
+        handle = @device.render_3d(frame, draws.size, edges: !edges.nil?, ssao: !ssao.nil?, scene_depth: needs_scene_depth,
+          samples: samples) do |command, descriptors, uniforms, phase|
           if phase == 3
             block = ssao.not_nil!.uniforms(frame.inverse_view_projection, frame.eye, frame.target.width, frame.target.height, -1_f32)
             @device.draw_ssao_raw_3d(command, descriptors, uniforms, block.bytes)
@@ -54,19 +56,19 @@ module Garnet::Vulkan
           if phase == 1
             if style = ssao
               block = style.uniforms(frame.inverse_view_projection, frame.eye, frame.target.width, frame.target.height, -1_f32)
-              @device.draw_ssao_blur_3d(command, descriptors, uniforms, frame.target.format, block.bytes)
+              @device.draw_ssao_blur_3d(command, descriptors, uniforms, frame.target.format, block.bytes, samples)
             end
             if style = edges
               block = style.uniforms(frame.inverse_view_projection, frame.eye, frame.outline_scale,
                 frame.target.width, frame.target.height, -1_f32)
-              @device.draw_edges_3d(command, descriptors, uniforms, frame.target.format, block.bytes)
+              @device.draw_edges_3d(command, descriptors, uniforms, frame.target.format, block.bytes, samples)
             end
             next
           end
           draws.each_with_index do |(batch, block, parameters, streams, indices, texture, maps, program), index|
             next if (phase == 0) != (index < split)
             @device.draw_3d(command, descriptors, uniforms, batch, block, parameters, streams, indices, texture.handle,
-              shadow_texture.handle, specular.handle, maps, frame.target.format, program, flip_cull: frame.flip_cull?)
+              shadow_texture.handle, specular.handle, maps, frame.target.format, program, flip_cull: frame.flip_cull?, samples: samples)
           end
         end
         info = Graphics::ImageInfo.new(target.width, target.height, color_space: Graphics::ColorSpace::Linear,
