@@ -171,10 +171,12 @@ module Garnet::Vulkan::Execution
       raise error
     end
 
-    def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, params : Array(Float32), sampler : Graphics::Sampler, mask : Texture? = nil, paint_params : Array(Float32) = Array(Float32).new(140, 0_f32), *, vertex_tint : Texture, blend = Graphics::DirectBlend::SourceOver)
+    # Encodes one 2D draw. *uniforms* is the packed
+    # `Graphics::Shaders::Draw2D::Draw2D` block (`Graphics::Draw2DUniforms`).
+    def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, uniforms : Bytes, sampler : Graphics::Sampler, mask : Texture? = nil, *, vertex_tint : Texture, blend = Graphics::DirectBlend::SourceOver)
       check
       cmd = @active || raise Graphics::Error.new("No active render pass")
-      raise ArgumentError.new("Expected 28 draw and 140 paint parameters") unless params.size == 28 && paint_params.size == 140
+      raise ArgumentError.new("Expected a #{Graphics::Shaders::Draw2D::Draw2D::SIZE}-byte Draw2D block") unless uniforms.size == Graphics::Shaders::Draw2D::Draw2D::SIZE
       [positions, uvs, indices, texture].each { |resource| check_resource(resource) }
       raise ArgumentError.new("Cannot sample the active render target") if @active_output.try(&.same?(texture))
       if @descriptors.empty? || @descriptor_used == 256
@@ -189,23 +191,18 @@ module Garnet::Vulkan::Execution
       check_resource(mask) if mask
       coverage = V::DescriptorImageInfo.new(sampler: self.linear, image_view: (mask || texture).view, image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
       mask_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: 1_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [coverage])
-      paint = IO::Memory.new
-      paint_params.each { |value| paint.write_bytes(value, IO::ByteFormat::SystemEndian) }
-      buffer = allocate_buffer(paint.size.to_u64, VK::BUFFER_USAGE_UNIFORM_BUFFER_BIT, host: true)
-      copy_host(buffer, paint.to_slice, write: true)
-      paint_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: 2_u32, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-        buffer_info: [V::DescriptorBufferInfo.new(buffer: buffer.handle, range: paint.size.to_u64)])
+      buffer = allocate_buffer(uniforms.size.to_u64, VK::BUFFER_USAGE_UNIFORM_BUFFER_BIT, host: true)
+      copy_host(buffer, uniforms, write: true)
+      block_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: 2_u32, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        buffer_info: [V::DescriptorBufferInfo.new(buffer: buffer.handle, range: uniforms.size.to_u64)])
       tint_info = V::DescriptorImageInfo.new(sampler: nearest, image_view: vertex_tint.view, image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
       tint_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: 3_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [tint_info])
       cmd.bind_pipeline(VK::PIPELINE_BIND_POINT_GRAPHICS, pipeline_2d(@active_format, blend))
-      handle.update_descriptor_sets([write, mask_write, paint_write, tint_write], [] of V::CopyDescriptorSet)
+      handle.update_descriptor_sets([write, mask_write, block_write, tint_write], [] of V::CopyDescriptorSet)
 
       cmd.bind_descriptor_sets(VK::PIPELINE_BIND_POINT_GRAPHICS, layout, 0_u32, [set], [] of UInt32)
       cmd.bind_vertex_buffers(0_u32, [positions.handle, uvs.handle], [0_u64, 0_u64])
       cmd.bind_index_buffer(indices.handle, 0_u64, VK::INDEX_TYPE_UINT32)
-      data = IO::Memory.new
-      params.each { |value| data.write_bytes(value, IO::ByteFormat::SystemEndian) }
-      cmd.push_constants(layout, VK::SHADER_STAGE_VERTEX_BIT | VK::SHADER_STAGE_FRAGMENT_BIT, 0_u32, data.to_slice)
       cmd.draw_indexed(count, 1_u32, 0_u32, 0, 0_u32)
     end
 

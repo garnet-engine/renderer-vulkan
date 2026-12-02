@@ -3,8 +3,6 @@ version: 0.1.0
 crystal: ">= 1.19.1"
 license: MIT
 description: Concrete Vulkan renderer for Garnet graphics
-scripts:
-  postinstall: make -C shaders
 dependencies:
   garnet-jobs:
     github: garnet-engine/jobs

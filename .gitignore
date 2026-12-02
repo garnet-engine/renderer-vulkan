@@ -1,6 +1,5 @@
 /lib/
 /.shards/
-/shaders/*.spv
 
 /docs/
 /doc/

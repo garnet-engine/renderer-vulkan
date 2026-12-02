@@ -23,7 +23,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends glslang-tools libegl-dev libgl-dev libgl1-mesa-dri libglfw3-dev libvulkan-dev mesa-vulkan-drivers xvfb
+          sudo apt-get install -y --no-install-recommends libegl-dev libgl-dev libgl1-mesa-dri libglfw3-dev libvulkan-dev mesa-vulkan-drivers xvfb
 
       - name: Configure access to private garnet-engine shards
         env:
@@ -35,9 +35,6 @@ jobs:
 
       - name: Install shards
         run: shards install
-
-      - name: Build native library
-        run: make -C shaders
 
       - name: Run specs
         run: xvfb-run -a env CRYSTAL_PATH="src:$(crystal env CRYSTAL_PATH)" crystal spec
