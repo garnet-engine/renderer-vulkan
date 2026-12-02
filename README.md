@@ -23,6 +23,19 @@ The renderer is confined to its owner thread. Upload, rendering, readback and pr
 
 Requires Crystal 1.19.1+ and a Vulkan loader/driver. The 2D and 3D shaders are the SPIR-V that `garnet shaders build` generates into [graphics](../graphics/README.md#built-in-shader-programs) from one Slang source per program, so building needs no shader compiler. `scripts/check-vulkan gpu`, `parity` and `build` verify resources, compare all shared fixture channels against OpenGL within two byte levels, and build the window example. Run it with `GARNET_EXAMPLE_FRAMES=120 "${TMPDIR:-/tmp}/garnet-renderer-vulkan-example"`. Current hardware validation is macOS/MoltenVK; other OS, mobile and console targets are not yet validated.
 
+## Compressed and HDR textures
+
+Precomputed textures (KTX2 files from the texture importer, `.hdr`/`.exr`
+environment maps; see [graphics](../graphics/README.md#compressed-and-hdr-textures))
+upload their stored mip levels in the matching `VK_FORMAT_*` (the KTX2
+Vulkan format numbers). The device enables `textureCompressionBC` and
+`textureCompressionASTC_LDR` when it has them, and
+`renderer.supports?(format)` reports formats whose UNORM and sRGB variants
+both support sampled, linearly filtered, transfer-destination images.
+Other formats are decoded to RGBA8 on the CPU before upload (ASTC on most
+desktop GPUs, for instance). `spec/texture_formats_spec.cr` compares each
+format's drawn mip levels with its CPU decoding.
+
 ## 3D multisampling
 
 A `Frame3D` whose target has `RenderTarget#msaa` above 1 renders into multisampled color and `D32_SFLOAT` attachments, with pipelines and render passes built for that sample count. The last subpass resolves color into the returned image. When SSAO, edge lines or soft materials read depth, the opaque pass resolves depth (sample 0) into the single-sampled depth image they sample. That pass is created with `vkCreateRenderPass2` and `VkSubpassDescriptionDepthStencilResolve`, so it needs a Vulkan 1.2 device; the instance requests 1.2. On 1.1 devices, frames that read depth render single-sampled. Counts outside the device's `framebufferColorSampleCounts` and `framebufferDepthSampleCounts` are lowered to the largest supported one.

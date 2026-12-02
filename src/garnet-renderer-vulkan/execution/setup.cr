@@ -45,11 +45,15 @@ module Garnet::Vulkan::Execution
       @blit_mipmaps = {VK::FORMAT_R8G8B8A8_UNORM, VK::FORMAT_R8G8B8A8_SRGB}.map do |format|
         physical.get_format_properties(format).optimal_tiling_features & blit == blit
       end
-      features = nil.as(V::PhysicalDeviceFeatures?)
-      if physical.get_features.sampler_anisotropy != 0
-        features = V::PhysicalDeviceFeatures.new(sampler_anisotropy: 1_u32)
+      supported = physical.get_features
+      features = V::PhysicalDeviceFeatures.new(
+        sampler_anisotropy: supported.sampler_anisotropy != 0 ? 1_u32 : 0_u32,
+        texture_compression_bc: supported.texture_compression_bc != 0 ? 1_u32 : 0_u32,
+        texture_compression_astc_ldr: supported.texture_compression_astc_ldr != 0 ? 1_u32 : 0_u32)
+      if supported.sampler_anisotropy != 0
         @max_anisotropy = {@properties.limits.max_sampler_anisotropy, 1_f32}.max
       end
+      @texture_formats = detect_texture_formats(supported.texture_compression_bc != 0, supported.texture_compression_astc_ldr != 0)
       available = physical.extension_properties.map(&.extension_name)
       extensions = [] of String
       extensions << "VK_KHR_portability_subset" if available.includes?("VK_KHR_portability_subset")
@@ -67,6 +71,20 @@ module Garnet::Vulkan::Execution
       @nearest = handle.create_sampler(sampler)
       sampler.min_filter = sampler.mag_filter = VK::FILTER_LINEAR
       @linear = handle.create_sampler(sampler)
+    end
+
+    # The precomputed texture formats the device samples with linear
+    # filtering (UNORM and sRGB variants both), given whether the BC and
+    # ASTC LDR compression features exist.
+    private def detect_texture_formats(bc : Bool, astc : Bool) : Set(Graphics::TextureFormat)
+      required = VK::FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK::FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK::FORMAT_FEATURE_TRANSFER_DST_BIT
+      formats = Set(Graphics::TextureFormat).new
+      Graphics::TextureFormat.each do |format|
+        next if (format.bc? && !bc) || (format.astc? && !astc)
+        variants = [Graphics::ColorSpace::Linear, Graphics::ColorSpace::SRGB].map { |space| Graphics::KTX2.vk_format(format, space) }.uniq!
+        formats << format if variants.all? { |variant| physical.get_format_properties(variant).optimal_tiling_features & required == required }
+      end
+      formats
     end
 
     private def shader_module(bytes : Bytes) : V::ShaderModule

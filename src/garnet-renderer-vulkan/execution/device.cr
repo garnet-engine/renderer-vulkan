@@ -23,6 +23,14 @@ module Garnet::Vulkan::Execution
     # :nodoc:
     # Builds mip chains on the CPU even where blits are supported (tests).
     property cpu_mipmaps = false
+    @texture_formats = Set(Graphics::TextureFormat).new
+
+    # Whether the device samples *format* (with linear filtering, in its
+    # UNORM and sRGB variants): BCn and ASTC when the device has the
+    # `textureCompressionBC` or `textureCompressionASTC_LDR` feature.
+    def supports?(format : Graphics::TextureFormat) : Bool
+      @texture_formats.includes?(format)
+    end
 
     {% for name, type in {instance: V::Instance, handle: V::Device, physical: V::PhysicalDevice, queue: V::Queue, pool: V::CommandPool, pass: V::RenderPass, bindings: V::DescriptorSetLayout, layout: V::PipelineLayout, nearest: V::Sampler, linear: V::Sampler} %}
       @{{name.id}} : ::{{type}}?
@@ -86,6 +94,43 @@ module Garnet::Vulkan::Execution
         raise error
       end
       output
+    end
+
+    # Creates a texture in *format* (sRGB per *srgb* where the format has
+    # an sRGB variant) and uploads each of *levels*, tightly packed rows of
+    # texels or blocks, largest first.
+    def upload_levels(format : Graphics::TextureFormat, srgb : Bool, width : Int32, height : Int32, levels : Array(Bytes)) : Texture
+      check
+      vk = Graphics::KTX2.vk_format(format, srgb ? Graphics::ColorSpace::SRGB : Graphics::ColorSpace::Linear)
+      output = allocate_texture(width, height, srgb, target: false, levels: levels.size, format: vk)
+      begin
+        total = levels.sum(0_i64, &.size)
+        staging = allocate_buffer(total.to_u64, VK::BUFFER_USAGE_TRANSFER_SRC_BIT, host: true)
+        joined = Bytes.new(total)
+        offset = 0
+        copies = levels.map_with_index do |level, index|
+          joined[offset, level.size].copy_from(level)
+          copy = V::BufferImageCopy.new(buffer_offset: offset.to_u64,
+            image_subresource: V::ImageSubresourceLayers.new(aspect_mask: VK::IMAGE_ASPECT_COLOR_BIT, mip_level: index.to_u32, layer_count: 1_u32),
+            image_extent: V::Extent3D.new(width: {width >> index, 1}.max.to_u32, height: {height >> index, 1}.max.to_u32, depth: 1_u32))
+          offset += level.size
+          copy
+        end
+        copy_host(staging, joined, write: true)
+        command do |cmd|
+          image_barrier(cmd, output, VK::IMAGE_LAYOUT_UNDEFINED, VK::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0_u32, VK::ACCESS_TRANSFER_WRITE_BIT, VK::PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK::PIPELINE_STAGE_TRANSFER_BIT)
+          cmd.copy_buffer_to_image(staging.handle, output.handle, VK::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, copies)
+          image_barrier(cmd, output, VK::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK::ACCESS_TRANSFER_WRITE_BIT, VK::ACCESS_SHADER_READ_BIT, VK::PIPELINE_STAGE_TRANSFER_BIT,
+            VK::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK::PIPELINE_STAGE_VERTEX_SHADER_BIT)
+        end
+        staging.close
+        output
+      rescue error
+        staging.try(&.close)
+        output.close
+        raise error
+      end
     end
 
     def dynamic_texture(width : Int32, height : Int32, srgb : Bool, levels = 1) : Texture
@@ -305,11 +350,13 @@ module Garnet::Vulkan::Execution
       Buffer.new(self, buffer, memory, size)
     end
 
-    private def allocate_texture(width : Int32, height : Int32, srgb : Bool, target : Bool, *, hdr = false, levels = 1) : Texture
+    private def allocate_texture(width : Int32, height : Int32, srgb : Bool, target : Bool, *, hdr = false, levels = 1, format : Int32? = nil) : Texture
       maximum = ::Math.min(16384_u32, @properties.limits.max_image_dimension2_d)
       raise ArgumentError.new("Texture extent exceeds Vulkan device/profile limit") if width <= 0 || height <= 0 || width.to_u32 > maximum || height.to_u32 > maximum
-      format = hdr ? VK::FORMAT_R16G16B16A16_SFLOAT : srgb ? VK::FORMAT_R8G8B8A8_SRGB : VK::FORMAT_R8G8B8A8_UNORM
-      usage = VK::IMAGE_USAGE_SAMPLED_BIT | VK::IMAGE_USAGE_TRANSFER_SRC_BIT | VK::IMAGE_USAGE_TRANSFER_DST_BIT
+      precomputed = !format.nil?
+      format ||= hdr ? VK::FORMAT_R16G16B16A16_SFLOAT : srgb ? VK::FORMAT_R8G8B8A8_SRGB : VK::FORMAT_R8G8B8A8_UNORM
+      usage = VK::IMAGE_USAGE_SAMPLED_BIT | VK::IMAGE_USAGE_TRANSFER_DST_BIT
+      usage |= VK::IMAGE_USAGE_TRANSFER_SRC_BIT unless precomputed
       usage |= VK::IMAGE_USAGE_COLOR_ATTACHMENT_BIT if target
       image = handle.create_image(V::ImageCreateInfo.new(image_type: VK::IMAGE_TYPE_2D, format: format,
         extent: V::Extent3D.new(width: width.to_u32, height: height.to_u32, depth: 1_u32), mip_levels: levels.to_u32, array_layers: 1_u32,
