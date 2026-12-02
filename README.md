@@ -21,7 +21,7 @@ Texture and mesh preparation caches weakly reference generic source identities. 
 
 The renderer is confined to its owner thread. Upload, rendering, readback and presentation currently wait for completion. Asynchronous frames, deferred retirement, custom material pipelines and render-thread orchestration remain future work. The general-purpose Vulkan shard leaves these decisions to its callers.
 
-Requires Crystal 1.19.1+, a Vulkan loader/driver and `glslangValidator` to build the bundled shader artifacts. `scripts/check-vulkan gpu`, `parity` and `build` verify resources, compare all shared fixture channels against OpenGL within two byte levels, and build the window example. Run it with `GARNET_EXAMPLE_FRAMES=120 "${TMPDIR:-/tmp}/garnet-renderer-vulkan-example"`. Current hardware validation is macOS/MoltenVK; other OS, mobile and console targets are not yet validated.
+Requires Crystal 1.19.1+ and a Vulkan loader/driver. The 2D and 3D shaders are the SPIR-V that `garnet shaders build` generates into [graphics](../graphics/README.md#built-in-shader-programs) from one Slang source per program, so building needs no shader compiler. `scripts/check-vulkan gpu`, `parity` and `build` verify resources, compare all shared fixture channels against OpenGL within two byte levels, and build the window example. Run it with `GARNET_EXAMPLE_FRAMES=120 "${TMPDIR:-/tmp}/garnet-renderer-vulkan-example"`. Current hardware validation is macOS/MoltenVK; other OS, mobile and console targets are not yet validated.
 
 ## Mixed composition
 

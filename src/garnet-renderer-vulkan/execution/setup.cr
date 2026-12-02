@@ -111,11 +111,13 @@ module Garnet::Vulkan::Execution
 
     private def setup_2d_pipelines(format : Graphics::ColorFormat) : Nil
       render_pass = pass_2d(format)
-      vertex = shader_module({{ read_file("#{__DIR__}/../../../shaders/shader.vert.spv") }}.to_slice)
-      fragment = shader_module({{ read_file("#{__DIR__}/../../../shaders/shader.frag.spv") }}.to_slice)
+      vertex_entry = Graphics::Shaders::Draw2D::DRAW2D_VERTEX
+      fragment_entry = Graphics::Shaders::Draw2D::DRAW2D_FRAGMENT
+      vertex = shader_module(vertex_entry.spirv)
+      fragment = shader_module(fragment_entry.spirv)
       stages = [
-        V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_VERTEX_BIT, module: vertex, name: "main"),
-        V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_FRAGMENT_BIT, module: fragment, name: "main"),
+        V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_VERTEX_BIT, module: vertex, name: vertex_entry.name),
+        V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_FRAGMENT_BIT, module: fragment, name: fragment_entry.name),
       ]
       vb = [
         V::VertexInputBindingDescription.new(binding: 0_u32, stride: 8_u32, input_rate: VK::VERTEX_INPUT_RATE_VERTEX),
@@ -157,12 +159,17 @@ module Garnet::Vulkan::Execution
 
     private def setup_pipeline
       @pass = pass_2d(Graphics::ColorFormat::RGBA8)
-      binding = V::DescriptorSetLayoutBinding.new(descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_FRAGMENT_BIT)
-      bindings = V::DescriptorSetLayoutCreateInfo.new(bindings: [V::DescriptorSetLayoutBinding.new(binding: 3_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_VERTEX_BIT), V::DescriptorSetLayoutBinding.new(binding: 2_u32, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_FRAGMENT_BIT), binding, V::DescriptorSetLayoutBinding.new(binding: 1_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_FRAGMENT_BIT)])
+      # The bindings of `Graphics::Shaders::Draw2D`: image, mask, the Draw2D
+      # block (read by both stages) and the vertex tint.
+      both = VK::SHADER_STAGE_VERTEX_BIT | VK::SHADER_STAGE_FRAGMENT_BIT
+      bindings = V::DescriptorSetLayoutCreateInfo.new(bindings: [
+        V::DescriptorSetLayoutBinding.new(binding: 0_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_FRAGMENT_BIT),
+        V::DescriptorSetLayoutBinding.new(binding: 1_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_FRAGMENT_BIT),
+        V::DescriptorSetLayoutBinding.new(binding: 2_u32, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptor_count: 1_u32, stage_flags: both),
+        V::DescriptorSetLayoutBinding.new(binding: 3_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_VERTEX_BIT),
+      ])
       @bindings = handle.create_descriptor_set_layout(bindings)
-      push = V::PushConstantRange.new(stage_flags: VK::SHADER_STAGE_VERTEX_BIT | VK::SHADER_STAGE_FRAGMENT_BIT, size: 112_u32)
-      layout = V::PipelineLayoutCreateInfo.new(set_layouts: [self.bindings], push_constant_ranges: [push])
+      layout = V::PipelineLayoutCreateInfo.new(set_layouts: [self.bindings])
       @layout = handle.create_pipeline_layout(layout)
       setup_2d_pipelines(Graphics::ColorFormat::RGBA8)
     end
