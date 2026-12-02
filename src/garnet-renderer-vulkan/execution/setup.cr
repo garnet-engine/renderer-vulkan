@@ -9,7 +9,9 @@ module Garnet::Vulkan::Execution
         extensions << "VK_KHR_portability_enumeration" unless extensions.includes?("VK_KHR_portability_enumeration")
         flags = VK::INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
       end
-      app = V::ApplicationInfo.new(application_name: "Crystal Vulkan", api_version: (1_u32 << 22) | (1_u32 << 12))
+      # Vulkan 1.2 is the highest version the renderer uses (for depth
+      # resolves); 1.1 devices still qualify and skip 1.2 features.
+      app = V::ApplicationInfo.new(application_name: "Crystal Vulkan", api_version: (1_u32 << 22) | (2_u32 << 12))
       @instance = V.create_instance(V::InstanceCreateInfo.new(application_info: app, flags: flags, enabled_extension_names: extensions))
     end
 
@@ -30,6 +32,7 @@ module Garnet::Vulkan::Execution
       end
       raise Graphics::BackendError.new("No Vulkan 1.1 graphics device available") unless @physical
       @properties = physical.get_properties
+      @depth_resolve_3d = @properties.api_version >= (1_u32 << 22) | (2_u32 << 12)
       @memory = physical.get_memory_properties
       [VK::FORMAT_R8G8B8A8_UNORM, VK::FORMAT_R8G8B8A8_SRGB].each do |format|
         properties = physical.get_format_properties(format)

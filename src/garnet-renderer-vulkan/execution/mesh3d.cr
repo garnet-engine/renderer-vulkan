@@ -1,24 +1,76 @@
 module Garnet::Vulkan::Execution
+  # :nodoc:
+  lib LibDepthResolve3D
+    # `VkSubpassDescriptionDepthStencilResolve` (Vulkan 1.2), which vulkan.cr does not wrap.
+    struct SubpassDescriptionDepthStencilResolve
+      s_type : VK::StructureType
+      p_next : Void*
+      depth_resolve_mode : VK::ResolveModeFlagBits
+      stencil_resolve_mode : VK::ResolveModeFlagBits
+      p_depth_stencil_resolve_attachment : VK::AttachmentReference2*
+    end
+  end
+
+  # Chained onto a `V::SubpassDescription2`, resolves the subpass's
+  # multisampled depth into *attachment* by taking sample 0 (the one mode
+  # every device with depth resolve supports).
+  class DepthResolve3D < V::Record
+    @native = LibDepthResolve3D::SubpassDescriptionDepthStencilResolve.new
+    property attachment : V::AttachmentReference2 = V::AttachmentReference2.new
+
+    def initialize(**fields : **T) forall T
+      super(**fields)
+    end
+
+    def to_unsafe : LibDepthResolve3D::SubpassDescriptionDepthStencilResolve*
+      @native.s_type = VK::STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE
+      @native.p_next = Pointer(Void).null
+      @native.depth_resolve_mode = VK::RESOLVE_MODE_SAMPLE_ZERO_BIT
+      @native.stencil_resolve_mode = VK::RESOLVE_MODE_NONE
+      @native.p_depth_stencil_resolve_attachment = attachment.to_unsafe
+      pointerof(@native)
+    end
+
+    # :nodoc:
+    def read_native(native = @native, owner : V::Resource? = nil) : self
+      self
+    end
+
+    # :nodoc:
+    def resources : Array(V::Resource)
+      [] of V::Resource
+    end
+  end
+
   class Device
-    @passes_3d = {} of Graphics::ColorFormat => V::RenderPass
+    # Render passes and pipelines are keyed by color format and sample count.
+    @passes_3d = {} of Tuple(Graphics::ColorFormat, Int32) => V::RenderPass
     @layout_3d : V::PipelineLayout?
     @bindings_3d : V::DescriptorSetLayout?
     @depth_3d : Texture?
     @scene_depth_3d : Texture?
-    @pipelines_3d = {} of Tuple(Graphics::ColorFormat, Graphics::Fragment3D?, Graphics::Alpha3D, Bool, Bool, Bool) => V::Pipeline
+    @pipelines_3d = {} of Tuple(Graphics::ColorFormat, Graphics::Fragment3D?, Graphics::Alpha3D, Bool, Bool, Bool, Int32) => V::Pipeline
     @samplers_3d = {} of Graphics::Sampler3D => V::Sampler
     @zero_vertices_3d : Buffer?
     # Render passes of a frame with edge lines, by format and phase (see `#render_3d`).
-    @edge_passes_3d = {} of Tuple(Graphics::ColorFormat, Int32) => V::RenderPass
+    @edge_passes_3d = {} of Tuple(Graphics::ColorFormat, Int32, Int32) => V::RenderPass
     @edge_bindings_3d : V::DescriptorSetLayout?
     @edge_layout_3d : V::PipelineLayout?
-    @edge_pipelines_3d = {} of Graphics::ColorFormat => V::Pipeline
+    @edge_pipelines_3d = {} of Tuple(Graphics::ColorFormat, Int32) => V::Pipeline
     @ssao_3d : Texture?
     @ssao_raw_pass_3d : V::RenderPass?
     @ssao_raw_pipeline_3d : V::Pipeline?
     @ssao_blur_bindings_3d : V::DescriptorSetLayout?
     @ssao_blur_layout_3d : V::PipelineLayout?
-    @ssao_blur_pipelines_3d = {} of Graphics::ColorFormat => V::Pipeline
+    @ssao_blur_pipelines_3d = {} of Tuple(Graphics::ColorFormat, Int32) => V::Pipeline
+    # Multisampled color and depth attachments, and the extent, sample count
+    # and format they were made for.
+    @msaa_color_3d : Texture?
+    @msaa_depth_3d : Texture?
+    @msaa_key_3d : Tuple(Int32, Int32, Int32, Graphics::ColorFormat)?
+    # Whether render passes can resolve depth (Vulkan 1.2), which multisampled
+    # frames need when SSAO, edge lines or materials read depth.
+    @depth_resolve_3d = false
 
     # Bytes per vertex of each stream, by attribute location: position, UV,
     # normal, joint indices, joint weights, color.
@@ -40,11 +92,26 @@ module Garnet::Vulkan::Execution
       @zero_vertices_3d = buffer
     end
 
+    # The largest sample count no greater than *requested* that this device
+    # renders color and depth attachments with. A frame that *reads_depth*
+    # renders single-sampled on devices that cannot resolve depth.
+    def supported_msaa_3d(requested : Int32, reads_depth : Bool) : Int32
+      return 1 if reads_depth && !@depth_resolve_3d
+      limits = @properties.limits
+      counts = limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts
+      Graphics::RenderTarget.supported_msaa(requested) { |count| counts & count.to_u32 != 0 }
+    end
+
     # Encodes one 3D render pass, or with *edges* / *ssao* multiple passes:
     # opaque draws (0), optional raw SSAO into scratch (3), screen-space depth
     # overlays (1), then remaining outline/blended draws (2).
+    #
+    # With *samples* above 1 (see `#supported_msaa_3d`), the passes draw into
+    # multisampled color and depth: the last one resolves color into the
+    # output and the opaque pass resolves depth into the single-sampled image
+    # that SSAO, edge lines and scene-depth reads sample.
     def render_3d(frame : Graphics::Frame3D, batches : Int32, edges = false, ssao = false, scene_depth = false,
-                  & : V::CommandBuffer, V::DescriptorPool, Array(Buffer), Int32 ->) : Texture
+                  samples : Int32 = 1, & : V::CommandBuffer, V::DescriptorPool, Array(Buffer), Int32 ->) : Texture
       check
       raise Graphics::Error.new("Render already active") if @active
       target = frame.target
@@ -63,20 +130,25 @@ module Garnet::Vulkan::Execution
         if phase == 3
           @ssao_raw_pass_3d ||= make_ssao_raw_pass_3d
         elsif phase < 0
-          @passes_3d[format] ||= make_3d_pass(format)
+          @passes_3d[{format, samples}] ||= make_3d_pass(format, samples: samples)
         else
-          @edge_passes_3d[{format, phase}] ||= make_3d_pass(format, phase)
+          @edge_passes_3d[{format, phase, samples}] ||= make_3d_pass(format, phase, samples)
         end
       end
       output = allocate_texture(target.width, target.height, false, target: true, hdr: target.format.hdr?)
       depth = depth_3d(target.width, target.height)
       scene_depth_tex = scene_depth_3d(target.width, target.height)
       ao_texture = ssao ? ssao_texture_3d(target.width, target.height) : nil
+      msaa = msaa_attachments_3d(target, samples) if samples > 1
       framebuffers = phases.map_with_index do |phase, index|
-        views = case phase
-                when 3 then [ao_texture.not_nil!.view]
-                when 1 then [output.view]
-                else        [output.view, depth.view]
+        views = if msaa
+                  msaa_views_3d(phase, msaa, output, depth, ao_texture)
+                else
+                  case phase
+                  when 3 then [ao_texture.not_nil!.view]
+                  when 1 then [output.view]
+                  else        [output.view, depth.view]
+                  end
                 end
         handle.create_framebuffer(V::FramebufferCreateInfo.new(render_pass: passes[index], attachments: views,
           width: target.width.to_u32, height: target.height.to_u32, layers: 1_u32))
@@ -120,12 +192,58 @@ module Garnet::Vulkan::Execution
     private alias EdgeShaders = Graphics::Shaders::Edges3D
     private alias SsaoShaders = Graphics::Shaders::Ssao3D
 
+    # The framebuffer attachments of *phase* of a multisampled frame: the
+    # multisampled color and depth, plus the image a pass resolves into.
+    private def msaa_views_3d(phase : Int32, msaa : Tuple(Texture, Texture), output : Texture, depth : Texture,
+                              ao_texture : Texture?) : Array(V::ImageView)
+      color, multisampled_depth = msaa
+      case phase
+      when 3 then [ao_texture.not_nil!.view]
+      when 1 then [color.view]
+      when 0 then [color.view, multisampled_depth.view, depth.view]
+      else        [color.view, multisampled_depth.view, output.view]
+      end
+    end
+
+    # Multisampled color and depth attachments for *target*, reused while
+    # its extent, format and *samples* stay the same.
+    private def msaa_attachments_3d(target : Graphics::RenderTarget, samples : Int32) : Tuple(Texture, Texture)
+      key = {target.width, target.height, samples, target.format}
+      color, depth = @msaa_color_3d, @msaa_depth_3d
+      return {color, depth} if color && depth && @msaa_key_3d == key
+      color.try &.close
+      depth.try &.close
+      @msaa_color_3d = @msaa_depth_3d = nil
+      @msaa_key_3d = nil
+      color = msaa_image_3d(target.width, target.height, samples, color_format_3d(target.format), depth: false)
+      depth = msaa_image_3d(target.width, target.height, samples, VK::FORMAT_D32_SFLOAT, depth: true)
+      @msaa_color_3d, @msaa_depth_3d, @msaa_key_3d = color, depth, key
+      {color, depth}
+    rescue error
+      color.try &.close
+      raise error
+    end
+
+    private def msaa_image_3d(width : Int32, height : Int32, samples : Int32, format, depth : Bool) : Texture
+      usage = depth ? VK::IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK::IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+      image = handle.create_image(V::ImageCreateInfo.new(image_type: VK::IMAGE_TYPE_2D, format: format,
+        extent: V::Extent3D.new(width: width.to_u32, height: height.to_u32, depth: 1_u32), mip_levels: 1_u32, array_layers: 1_u32,
+        samples: samples.to_u32, tiling: VK::IMAGE_TILING_OPTIMAL, usage: usage,
+        sharing_mode: VK::SHARING_MODE_EXCLUSIVE, initial_layout: VK::IMAGE_LAYOUT_UNDEFINED))
+      memory = allocate_memory(handle.get_image_memory_requirements(image), VK::MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+      handle.bind_image_memory(image, memory, 0_u64)
+      aspect = depth ? VK::IMAGE_ASPECT_DEPTH_BIT : VK::IMAGE_ASPECT_COLOR_BIT
+      range = V::ImageSubresourceRange.new(aspect_mask: aspect, level_count: 1_u32, layer_count: 1_u32)
+      view = handle.create_image_view(V::ImageViewCreateInfo.new(image: image, view_type: VK::IMAGE_VIEW_TYPE_2D, format: format, subresource_range: range))
+      Texture.new(self, image, view, memory, width, height)
+    end
+
     # Draws the edge lines in phase 1 of `#render_3d`; *bytes* is the packed
     # `EdgeUniforms` block.
     def draw_edges_3d(cmd : V::CommandBuffer, descriptors : V::DescriptorPool, uniforms : Array(Buffer),
-                      format : Graphics::ColorFormat, bytes : Bytes) : Nil
+                      format : Graphics::ColorFormat, bytes : Bytes, samples : Int32 = 1) : Nil
       setup_edge_layout_3d unless @edge_layout_3d
-      pipeline = @edge_pipelines_3d[format] ||= make_edge_pipeline_3d(format)
+      pipeline = @edge_pipelines_3d[{format, samples}] ||= make_edge_pipeline_3d(format, samples)
       set = handle.allocate_descriptor_sets(V::DescriptorSetAllocateInfo.new(descriptor_pool: descriptors,
         set_layouts: [@edge_bindings_3d.not_nil!])).first
       buffer = allocate_buffer(bytes.size.to_u64, VK::BUFFER_USAGE_UNIFORM_BUFFER_BIT, host: true)
@@ -153,7 +271,7 @@ module Garnet::Vulkan::Execution
       @edge_layout_3d = handle.create_pipeline_layout(V::PipelineLayoutCreateInfo.new(set_layouts: [@edge_bindings_3d.not_nil!]))
     end
 
-    private def make_edge_pipeline_3d(format : Graphics::ColorFormat) : V::Pipeline
+    private def make_edge_pipeline_3d(format : Graphics::ColorFormat, samples : Int32) : V::Pipeline
       vertex = shader_module(EdgeShaders::EDGES_VERTEX.spirv)
       fragment = shader_module(EdgeShaders::EDGES_FRAGMENT.spirv)
       stages = [V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_VERTEX_BIT, module: vertex, name: EdgeShaders::EDGES_VERTEX.name),
@@ -169,10 +287,10 @@ module Garnet::Vulkan::Execution
         viewport_state: V::PipelineViewportStateCreateInfo.new(viewport_count: 1_u32, scissor_count: 1_u32),
         rasterization_state: V::PipelineRasterizationStateCreateInfo.new(polygon_mode: VK::POLYGON_MODE_FILL,
           cull_mode: VK::CULL_MODE_NONE, front_face: VK::FRONT_FACE_COUNTER_CLOCKWISE, line_width: 1_f32),
-        multisample_state: V::PipelineMultisampleStateCreateInfo.new(rasterization_samples: VK::SAMPLE_COUNT_1_BIT),
+        multisample_state: V::PipelineMultisampleStateCreateInfo.new(rasterization_samples: samples.to_u32),
         color_blend_state: V::PipelineColorBlendStateCreateInfo.new(attachments: [blend]),
         dynamic_state: V::PipelineDynamicStateCreateInfo.new(dynamic_states: [VK::DYNAMIC_STATE_VIEWPORT, VK::DYNAMIC_STATE_SCISSOR]),
-        layout: @edge_layout_3d.not_nil!, render_pass: @edge_passes_3d[{format, 1}])
+        layout: @edge_layout_3d.not_nil!, render_pass: @edge_passes_3d[{format, 1, samples}])
       handle.create_graphics_pipelines([info]).first
     end
 
@@ -199,9 +317,9 @@ module Garnet::Vulkan::Execution
     end
 
     def draw_ssao_blur_3d(cmd : V::CommandBuffer, descriptors : V::DescriptorPool, uniforms : Array(Buffer),
-                          format : Graphics::ColorFormat, bytes : Bytes) : Nil
+                          format : Graphics::ColorFormat, bytes : Bytes, samples : Int32 = 1) : Nil
       setup_ssao_blur_layout_3d unless @ssao_blur_layout_3d
-      pipeline = @ssao_blur_pipelines_3d[format] ||= make_ssao_blur_pipeline_3d(format)
+      pipeline = @ssao_blur_pipelines_3d[{format, samples}] ||= make_ssao_blur_pipeline_3d(format, samples)
       set = handle.allocate_descriptor_sets(V::DescriptorSetAllocateInfo.new(descriptor_pool: descriptors,
         set_layouts: [@ssao_blur_bindings_3d.not_nil!])).first
       buffer = allocate_buffer(bytes.size.to_u64, VK::BUFFER_USAGE_UNIFORM_BUFFER_BIT, host: true)
@@ -276,7 +394,7 @@ module Garnet::Vulkan::Execution
       handle.create_graphics_pipelines([info]).first
     end
 
-    private def make_ssao_blur_pipeline_3d(format : Graphics::ColorFormat) : V::Pipeline
+    private def make_ssao_blur_pipeline_3d(format : Graphics::ColorFormat, samples : Int32) : V::Pipeline
       vertex = shader_module(SsaoShaders::SSAO_VERTEX.spirv)
       fragment = shader_module(SsaoShaders::SSAO_BLUR_FRAGMENT.spirv)
       stages = [V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_VERTEX_BIT, module: vertex, name: SsaoShaders::SSAO_VERTEX.name),
@@ -292,10 +410,10 @@ module Garnet::Vulkan::Execution
         viewport_state: V::PipelineViewportStateCreateInfo.new(viewport_count: 1_u32, scissor_count: 1_u32),
         rasterization_state: V::PipelineRasterizationStateCreateInfo.new(polygon_mode: VK::POLYGON_MODE_FILL,
           cull_mode: VK::CULL_MODE_NONE, front_face: VK::FRONT_FACE_COUNTER_CLOCKWISE, line_width: 1_f32),
-        multisample_state: V::PipelineMultisampleStateCreateInfo.new(rasterization_samples: VK::SAMPLE_COUNT_1_BIT),
+        multisample_state: V::PipelineMultisampleStateCreateInfo.new(rasterization_samples: samples.to_u32),
         color_blend_state: V::PipelineColorBlendStateCreateInfo.new(attachments: [blend]),
         dynamic_state: V::PipelineDynamicStateCreateInfo.new(dynamic_states: [VK::DYNAMIC_STATE_VIEWPORT, VK::DYNAMIC_STATE_SCISSOR]),
-        layout: @ssao_blur_layout_3d.not_nil!, render_pass: @edge_passes_3d[{format, 1}])
+        layout: @ssao_blur_layout_3d.not_nil!, render_pass: @edge_passes_3d[{format, 1, samples}])
       handle.create_graphics_pipelines([info]).first
     end
 
@@ -315,7 +433,7 @@ module Garnet::Vulkan::Execution
                 batch : Graphics::DrawBatch3D, block : Bytes, parameters : Bytes?, streams : StaticArray(Buffer?, 6),
                 indices : Buffer, texture : Texture, shadow : Texture, specular : Texture,
                 maps : Array(Tuple(Texture, Graphics::Sampler3D)), format : Graphics::ColorFormat,
-                program : Graphics::Fragment3D?, flip_cull : Bool = false) : Nil
+                program : Graphics::Fragment3D?, flip_cull : Bool = false, samples : Int32 = 1) : Nil
       draw = batch.draw
       material = draw.material
       layout = @layout_3d.not_nil!
@@ -336,8 +454,10 @@ module Garnet::Vulkan::Execution
       parameters.try { |values| writes << buffer_write_3d(set, PARAMETER_BINDING_3D, values, uniforms) }
       handle.update_descriptor_sets(writes, [] of V::CopyDescriptorSet)
       alpha_key = material.alpha.translucent? ? material.alpha : Graphics::Alpha3D::Opaque
-      key = {format, program, alpha_key, material.depth_write?, material.double_sided?, flip_cull}
-      setup_pipelines_3d(@passes_3d[format] ||= make_3d_pass(format), format, program, flip_cull) unless @pipelines_3d.has_key?(key)
+      key = {format, program, alpha_key, material.depth_write?, material.double_sided?, flip_cull, samples}
+      unless @pipelines_3d.has_key?(key)
+        setup_pipelines_3d(@passes_3d[{format, samples}] ||= make_3d_pass(format, samples: samples), format, program, flip_cull, samples)
+      end
       cmd.bind_pipeline(VK::PIPELINE_BIND_POINT_GRAPHICS, @pipelines_3d[key])
       cmd.bind_descriptor_sets(VK::PIPELINE_BIND_POINT_GRAPHICS, layout, 0_u32, [set], [] of UInt32)
       zeros = @zero_vertices_3d || raise ArgumentError.new("Reserve zero vertices before drawing")
@@ -362,10 +482,8 @@ module Garnet::Vulkan::Execution
         buffer_info: [V::DescriptorBufferInfo.new(buffer: buffer.handle, range: bytes.size.to_u64)])
     end
 
-    # The 3D render pass, or with *phase* 0, 1 or 2 one of the three passes
-    # of a frame with edge lines: 0 clears and keeps depth readable, 1 loads
-    # color without depth, 2 loads both and hands the color on for sampling.
-    private def make_3d_pass(format : Graphics::ColorFormat, phase = -1) : V::RenderPass
+    # The Vulkan format of *format* color attachments, checking HDR support.
+    private def color_format_3d(format : Graphics::ColorFormat)
       native = format.hdr? ? VK::FORMAT_R16G16B16A16_SFLOAT : VK::FORMAT_R8G8B8A8_UNORM
       if format.hdr?
         required = VK::FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK::FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
@@ -373,6 +491,16 @@ module Garnet::Vulkan::Execution
         features = physical.get_format_properties(native).optimal_tiling_features
         raise ArgumentError.new("Vulkan device lacks blendable RGBA16F targets") unless features & required == required
       end
+      native
+    end
+
+    # The 3D render pass, or with *phase* 0, 1 or 2 one of the three passes
+    # of a frame with edge lines: 0 clears and keeps depth readable, 1 loads
+    # color without depth, 2 loads both and hands the color on for sampling.
+    # With *samples* above 1, see `#make_msaa_3d_pass`.
+    private def make_3d_pass(format : Graphics::ColorFormat, phase = -1, samples = 1) : V::RenderPass
+      return make_msaa_3d_pass(format, phase, samples) if samples > 1
+      native = color_format_3d(format)
       attachment = VK::IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
       depth_read = VK::IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
       color = V::AttachmentDescription.new(format: native, samples: VK::SAMPLE_COUNT_1_BIT,
@@ -399,7 +527,14 @@ module Garnet::Vulkan::Execution
       end
       subpass = V::SubpassDescription.new(pipeline_bind_point: VK::PIPELINE_BIND_POINT_GRAPHICS,
         color_attachments: [color_ref], depth_stencil_attachment: depth_ref)
-      deps = [
+      handle.create_render_pass(V::RenderPassCreateInfo.new(attachments: [color, depth], subpasses: [subpass], dependencies: scene_dependencies_3d))
+    end
+
+    # Dependencies of a pass that draws meshes: on earlier color writes and
+    # depth reads, and of later sampling or copying on its color writes
+    # (which include multisample resolves).
+    private def scene_dependencies_3d : Array(V::SubpassDependency)
+      [
         V::SubpassDependency.new(src_subpass: VK::SUBPASS_EXTERNAL, dst_subpass: 0_u32,
           src_stage_mask: VK::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK::PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
           dst_stage_mask: VK::PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -415,7 +550,81 @@ module Garnet::Vulkan::Execution
           dst_stage_mask: VK::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK::PIPELINE_STAGE_TRANSFER_BIT,
           src_access_mask: VK::ACCESS_COLOR_ATTACHMENT_WRITE_BIT, dst_access_mask: VK::ACCESS_SHADER_READ_BIT | VK::ACCESS_TRANSFER_READ_BIT),
       ]
-      handle.create_render_pass(V::RenderPassCreateInfo.new(attachments: [color, depth], subpasses: [subpass], dependencies: deps))
+    end
+
+    # A multisampled counterpart of `#make_3d_pass` with attachments
+    # [color, depth, resolve] (all *samples* per pixel but the resolve): the
+    # single pass (-1) and phase 2 resolve color into the output, phase 0
+    # (`#make_msaa_opaque_pass_3d`) resolves depth instead, and phase 1 draws
+    # into the multisampled color alone. Multisampled attachments stay in
+    # attachment layouts between phases; only the resolve targets are sampled.
+    private def make_msaa_3d_pass(format : Graphics::ColorFormat, phase : Int32, samples : Int32) : V::RenderPass
+      return make_msaa_opaque_pass_3d(format, samples) if phase == 0
+      native = color_format_3d(format)
+      attachment = VK::IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+      depth_layout = VK::IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+      color = V::AttachmentDescription.new(format: native, samples: samples.to_u32,
+        load_op: phase > 0 ? VK::ATTACHMENT_LOAD_OP_LOAD : VK::ATTACHMENT_LOAD_OP_CLEAR,
+        store_op: phase == 1 ? VK::ATTACHMENT_STORE_OP_STORE : VK::ATTACHMENT_STORE_OP_DONT_CARE,
+        stencil_load_op: VK::ATTACHMENT_LOAD_OP_DONT_CARE, stencil_store_op: VK::ATTACHMENT_STORE_OP_DONT_CARE,
+        initial_layout: phase > 0 ? attachment : VK::IMAGE_LAYOUT_UNDEFINED, final_layout: attachment)
+      color_ref = V::AttachmentReference.new(attachment: 0_u32, layout: attachment)
+      if phase == 1
+        subpass = V::SubpassDescription.new(pipeline_bind_point: VK::PIPELINE_BIND_POINT_GRAPHICS, color_attachments: [color_ref])
+        deps = [V::SubpassDependency.new(src_subpass: VK::SUBPASS_EXTERNAL, dst_subpass: 0_u32,
+          src_stage_mask: VK::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK::PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+          dst_stage_mask: VK::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+          src_access_mask: VK::ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK::ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+          dst_access_mask: VK::ACCESS_SHADER_READ_BIT | VK::ACCESS_COLOR_ATTACHMENT_READ_BIT | VK::ACCESS_COLOR_ATTACHMENT_WRITE_BIT)]
+        return handle.create_render_pass(V::RenderPassCreateInfo.new(attachments: [color], subpasses: [subpass], dependencies: deps))
+      end
+      depth = V::AttachmentDescription.new(format: VK::FORMAT_D32_SFLOAT, samples: samples.to_u32,
+        load_op: phase == 2 ? VK::ATTACHMENT_LOAD_OP_LOAD : VK::ATTACHMENT_LOAD_OP_CLEAR, store_op: VK::ATTACHMENT_STORE_OP_DONT_CARE,
+        stencil_load_op: VK::ATTACHMENT_LOAD_OP_DONT_CARE, stencil_store_op: VK::ATTACHMENT_STORE_OP_DONT_CARE,
+        initial_layout: phase == 2 ? depth_layout : VK::IMAGE_LAYOUT_UNDEFINED, final_layout: depth_layout)
+      resolve = V::AttachmentDescription.new(format: native, samples: VK::SAMPLE_COUNT_1_BIT,
+        load_op: VK::ATTACHMENT_LOAD_OP_DONT_CARE, store_op: VK::ATTACHMENT_STORE_OP_STORE,
+        stencil_load_op: VK::ATTACHMENT_LOAD_OP_DONT_CARE, stencil_store_op: VK::ATTACHMENT_STORE_OP_DONT_CARE,
+        initial_layout: VK::IMAGE_LAYOUT_UNDEFINED, final_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+      subpass = V::SubpassDescription.new(pipeline_bind_point: VK::PIPELINE_BIND_POINT_GRAPHICS, color_attachments: [color_ref],
+        resolve_attachments: [V::AttachmentReference.new(attachment: 2_u32, layout: attachment)],
+        depth_stencil_attachment: V::AttachmentReference.new(attachment: 1_u32, layout: depth_layout))
+      handle.create_render_pass(V::RenderPassCreateInfo.new(attachments: [color, depth, resolve], subpasses: [subpass],
+        dependencies: scene_dependencies_3d))
+    end
+
+    # The opaque phase of a multisampled frame whose depth is read later:
+    # keeps the multisampled color and depth for the next phases and resolves
+    # depth (sample 0) into the single-sampled depth image, left readable.
+    # Depth resolves need `vkCreateRenderPass2` (Vulkan 1.2).
+    private def make_msaa_opaque_pass_3d(format : Graphics::ColorFormat, samples : Int32) : V::RenderPass
+      attachment = VK::IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+      depth_layout = VK::IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+      keep = VK::ATTACHMENT_STORE_OP_STORE
+      color = V::AttachmentDescription2.new(format: color_format_3d(format), samples: samples.to_u32,
+        load_op: VK::ATTACHMENT_LOAD_OP_CLEAR, store_op: keep,
+        stencil_load_op: VK::ATTACHMENT_LOAD_OP_DONT_CARE, stencil_store_op: VK::ATTACHMENT_STORE_OP_DONT_CARE,
+        initial_layout: VK::IMAGE_LAYOUT_UNDEFINED, final_layout: attachment)
+      depth = V::AttachmentDescription2.new(format: VK::FORMAT_D32_SFLOAT, samples: samples.to_u32,
+        load_op: VK::ATTACHMENT_LOAD_OP_CLEAR, store_op: keep,
+        stencil_load_op: VK::ATTACHMENT_LOAD_OP_DONT_CARE, stencil_store_op: VK::ATTACHMENT_STORE_OP_DONT_CARE,
+        initial_layout: VK::IMAGE_LAYOUT_UNDEFINED, final_layout: depth_layout)
+      resolved = V::AttachmentDescription2.new(format: VK::FORMAT_D32_SFLOAT, samples: VK::SAMPLE_COUNT_1_BIT,
+        load_op: VK::ATTACHMENT_LOAD_OP_DONT_CARE, store_op: keep,
+        stencil_load_op: VK::ATTACHMENT_LOAD_OP_DONT_CARE, stencil_store_op: VK::ATTACHMENT_STORE_OP_DONT_CARE,
+        initial_layout: VK::IMAGE_LAYOUT_UNDEFINED, final_layout: VK::IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+      resolve = DepthResolve3D.new(attachment: V::AttachmentReference2.new(attachment: 2_u32, layout: depth_layout,
+        aspect_mask: VK::IMAGE_ASPECT_DEPTH_BIT))
+      subpass = V::SubpassDescription2.new(pipeline_bind_point: VK::PIPELINE_BIND_POINT_GRAPHICS, next: resolve,
+        color_attachments: [V::AttachmentReference2.new(attachment: 0_u32, layout: attachment, aspect_mask: VK::IMAGE_ASPECT_COLOR_BIT)],
+        depth_stencil_attachment: V::AttachmentReference2.new(attachment: 1_u32, layout: depth_layout, aspect_mask: VK::IMAGE_ASPECT_DEPTH_BIT))
+      dependencies = scene_dependencies_3d.map do |dependency|
+        V::SubpassDependency2.new(src_subpass: dependency.src_subpass, dst_subpass: dependency.dst_subpass,
+          src_stage_mask: dependency.src_stage_mask, dst_stage_mask: dependency.dst_stage_mask,
+          src_access_mask: dependency.src_access_mask, dst_access_mask: dependency.dst_access_mask)
+      end
+      handle.create_render_pass2(V::RenderPassCreateInfo2.new(attachments: [color, depth, resolved], subpasses: [subpass],
+        dependencies: dependencies))
     end
 
     private def setup_3d_layout
@@ -440,7 +649,8 @@ module Garnet::Vulkan::Execution
       raise error
     end
 
-    private def setup_pipelines_3d(pass, format : Graphics::ColorFormat, custom : Graphics::Fragment3D? = nil, flip_cull : Bool = false)
+    private def setup_pipelines_3d(pass, format : Graphics::ColorFormat, custom : Graphics::Fragment3D? = nil, flip_cull : Bool = false,
+                                   sample_count : Int32 = 1)
       vertex_entry = Graphics::Shaders::Mesh3D::MESH3D_VERTEX
       vertex = shader_module(vertex_entry.spirv)
       fragment, entry = if custom
@@ -455,9 +665,9 @@ module Garnet::Vulkan::Execution
       input = V::PipelineVertexInputStateCreateInfo.new(vertex_binding_descriptions: vb, vertex_attribute_descriptions: va)
       assembly = V::PipelineInputAssemblyStateCreateInfo.new(topology: VK::PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
       viewport = V::PipelineViewportStateCreateInfo.new(viewport_count: 1_u32, scissor_count: 1_u32)
-      samples = V::PipelineMultisampleStateCreateInfo.new(rasterization_samples: VK::SAMPLE_COUNT_1_BIT)
+      samples = V::PipelineMultisampleStateCreateInfo.new(rasterization_samples: sample_count.to_u32)
       dynamic = V::PipelineDynamicStateCreateInfo.new(dynamic_states: [VK::DYNAMIC_STATE_VIEWPORT, VK::DYNAMIC_STATE_SCISSOR])
-      builds = {} of Tuple(Graphics::ColorFormat, Graphics::Fragment3D?, Graphics::Alpha3D, Bool, Bool, Bool) => V::Pipeline
+      builds = {} of Tuple(Graphics::ColorFormat, Graphics::Fragment3D?, Graphics::Alpha3D, Bool, Bool, Bool, Int32) => V::Pipeline
       front_face = flip_cull ? VK::FRONT_FACE_CLOCKWISE : VK::FRONT_FACE_COUNTER_CLOCKWISE
       {Graphics::Alpha3D::Opaque, Graphics::Alpha3D::Blend, Graphics::Alpha3D::Additive}.each do |alpha_mode|
         {false, true}.each do |depth_write|
@@ -480,7 +690,7 @@ module Garnet::Vulkan::Execution
               viewport_state: viewport, rasterization_state: raster, multisample_state: samples, depth_stencil_state: depth,
               color_blend_state: V::PipelineColorBlendStateCreateInfo.new(attachments: [blend_attachment]), dynamic_state: dynamic,
               layout: @layout_3d.not_nil!, render_pass: pass)
-            builds[{format, custom, alpha_mode, depth_write, double_sided, flip_cull}] = handle.create_graphics_pipelines([pipeline]).first
+            builds[{format, custom, alpha_mode, depth_write, double_sided, flip_cull, sample_count}] = handle.create_graphics_pipelines([pipeline]).first
           end
         end
       end
@@ -598,6 +808,10 @@ module Garnet::Vulkan::Execution
     private def close_3d
       @depth_3d.try &.close
       @depth_3d = nil
+      @msaa_color_3d.try &.close
+      @msaa_depth_3d.try &.close
+      @msaa_color_3d = @msaa_depth_3d = nil
+      @msaa_key_3d = nil
       @scene_depth_3d.try &.close
       @scene_depth_3d = nil
       @ssao_3d.try &.close
