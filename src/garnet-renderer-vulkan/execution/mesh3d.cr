@@ -117,16 +117,17 @@ module Garnet::Vulkan::Execution
       uniforms.try &.each(&.close)
     end
 
-    # Draws the edge lines in phase 1 of `#render_3d`: *values* are the
-    # inverse view-projection, eye (w = depth step), settings, premultiplied
-    # color and pixel size, as edges3d.frag declares them.
+    private alias EdgeShaders = Graphics::Shaders::Edges3D
+    private alias SsaoShaders = Graphics::Shaders::Ssao3D
+
+    # Draws the edge lines in phase 1 of `#render_3d`; *bytes* is the packed
+    # `EdgeUniforms` block.
     def draw_edges_3d(cmd : V::CommandBuffer, descriptors : V::DescriptorPool, uniforms : Array(Buffer),
-                      format : Graphics::ColorFormat, values : Array(Float32)) : Nil
+                      format : Graphics::ColorFormat, bytes : Bytes) : Nil
       setup_edge_layout_3d unless @edge_layout_3d
       pipeline = @edge_pipelines_3d[format] ||= make_edge_pipeline_3d(format)
       set = handle.allocate_descriptor_sets(V::DescriptorSetAllocateInfo.new(descriptor_pool: descriptors,
         set_layouts: [@edge_bindings_3d.not_nil!])).first
-      bytes = Bytes.new(values.to_unsafe.as(UInt8*), values.size * sizeof(Float32))
       buffer = allocate_buffer(bytes.size.to_u64, VK::BUFFER_USAGE_UNIFORM_BUFFER_BIT, host: true)
       uniforms << buffer
       copy_host(buffer, bytes, write: true)
@@ -153,10 +154,10 @@ module Garnet::Vulkan::Execution
     end
 
     private def make_edge_pipeline_3d(format : Graphics::ColorFormat) : V::Pipeline
-      vertex = shader_module({{ read_file("#{__DIR__}/../../../shaders/edges3d.vert.spv") }}.to_slice)
-      fragment = shader_module({{ read_file("#{__DIR__}/../../../shaders/edges3d.frag.spv") }}.to_slice)
-      stages = [V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_VERTEX_BIT, module: vertex, name: "main"),
-                V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_FRAGMENT_BIT, module: fragment, name: "main")]
+      vertex = shader_module(EdgeShaders::EDGES_VERTEX.spirv)
+      fragment = shader_module(EdgeShaders::EDGES_FRAGMENT.spirv)
+      stages = [V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_VERTEX_BIT, module: vertex, name: EdgeShaders::EDGES_VERTEX.name),
+                V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_FRAGMENT_BIT, module: fragment, name: EdgeShaders::EDGES_FRAGMENT.name)]
       input = V::PipelineVertexInputStateCreateInfo.new(vertex_binding_descriptions: [] of V::VertexInputBindingDescription,
         vertex_attribute_descriptions: [] of V::VertexInputAttributeDescription)
       blend = V::PipelineColorBlendAttachmentState.new(blend_enable: 1_u32,
@@ -175,13 +176,14 @@ module Garnet::Vulkan::Execution
       handle.create_graphics_pipelines([info]).first
     end
 
+    # Computes raw occlusion into the scratch target in phase 3; *bytes* is
+    # the packed `SsaoUniforms` block.
     def draw_ssao_raw_3d(cmd : V::CommandBuffer, descriptors : V::DescriptorPool, uniforms : Array(Buffer),
-                         values : Array(Float32)) : Nil
+                         bytes : Bytes) : Nil
       setup_edge_layout_3d unless @edge_layout_3d
       pipeline = @ssao_raw_pipeline_3d ||= make_ssao_raw_pipeline_3d
       set = handle.allocate_descriptor_sets(V::DescriptorSetAllocateInfo.new(descriptor_pool: descriptors,
         set_layouts: [@edge_bindings_3d.not_nil!])).first
-      bytes = Bytes.new(values.to_unsafe.as(UInt8*), values.size * sizeof(Float32))
       buffer = allocate_buffer(bytes.size.to_u64, VK::BUFFER_USAGE_UNIFORM_BUFFER_BIT, host: true)
       uniforms << buffer
       copy_host(buffer, bytes, write: true)
@@ -197,12 +199,11 @@ module Garnet::Vulkan::Execution
     end
 
     def draw_ssao_blur_3d(cmd : V::CommandBuffer, descriptors : V::DescriptorPool, uniforms : Array(Buffer),
-                          format : Graphics::ColorFormat, values : Array(Float32)) : Nil
+                          format : Graphics::ColorFormat, bytes : Bytes) : Nil
       setup_ssao_blur_layout_3d unless @ssao_blur_layout_3d
       pipeline = @ssao_blur_pipelines_3d[format] ||= make_ssao_blur_pipeline_3d(format)
       set = handle.allocate_descriptor_sets(V::DescriptorSetAllocateInfo.new(descriptor_pool: descriptors,
         set_layouts: [@ssao_blur_bindings_3d.not_nil!])).first
-      bytes = Bytes.new(values.to_unsafe.as(UInt8*), values.size * sizeof(Float32))
       buffer = allocate_buffer(bytes.size.to_u64, VK::BUFFER_USAGE_UNIFORM_BUFFER_BIT, host: true)
       uniforms << buffer
       copy_host(buffer, bytes, write: true)
@@ -256,10 +257,10 @@ module Garnet::Vulkan::Execution
     end
 
     private def make_ssao_raw_pipeline_3d : V::Pipeline
-      vertex = shader_module({{ read_file("#{__DIR__}/../../../shaders/edges3d.vert.spv") }}.to_slice)
-      fragment = shader_module({{ read_file("#{__DIR__}/../../../shaders/ssao3d.frag.spv") }}.to_slice)
-      stages = [V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_VERTEX_BIT, module: vertex, name: "main"),
-                V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_FRAGMENT_BIT, module: fragment, name: "main")]
+      vertex = shader_module(SsaoShaders::SSAO_VERTEX.spirv)
+      fragment = shader_module(SsaoShaders::SSAO_FRAGMENT.spirv)
+      stages = [V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_VERTEX_BIT, module: vertex, name: SsaoShaders::SSAO_VERTEX.name),
+                V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_FRAGMENT_BIT, module: fragment, name: SsaoShaders::SSAO_FRAGMENT.name)]
       input = V::PipelineVertexInputStateCreateInfo.new(vertex_binding_descriptions: [] of V::VertexInputBindingDescription,
         vertex_attribute_descriptions: [] of V::VertexInputAttributeDescription)
       blend = V::PipelineColorBlendAttachmentState.new(blend_enable: 0_u32, color_write_mask: 15_u32)
@@ -276,10 +277,10 @@ module Garnet::Vulkan::Execution
     end
 
     private def make_ssao_blur_pipeline_3d(format : Graphics::ColorFormat) : V::Pipeline
-      vertex = shader_module({{ read_file("#{__DIR__}/../../../shaders/edges3d.vert.spv") }}.to_slice)
-      fragment = shader_module({{ read_file("#{__DIR__}/../../../shaders/ssao3d_blur.frag.spv") }}.to_slice)
-      stages = [V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_VERTEX_BIT, module: vertex, name: "main"),
-                V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_FRAGMENT_BIT, module: fragment, name: "main")]
+      vertex = shader_module(SsaoShaders::SSAO_VERTEX.spirv)
+      fragment = shader_module(SsaoShaders::SSAO_BLUR_FRAGMENT.spirv)
+      stages = [V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_VERTEX_BIT, module: vertex, name: SsaoShaders::SSAO_VERTEX.name),
+                V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_FRAGMENT_BIT, module: fragment, name: SsaoShaders::SSAO_BLUR_FRAGMENT.name)]
       input = V::PipelineVertexInputStateCreateInfo.new(vertex_binding_descriptions: [] of V::VertexInputBindingDescription,
         vertex_attribute_descriptions: [] of V::VertexInputAttributeDescription)
       blend = V::PipelineColorBlendAttachmentState.new(blend_enable: 1_u32,
