@@ -47,26 +47,19 @@ module Garnet::Vulkan
         @device.zero_vertices_3d(draws.max_of? { |entry| entry[0].draw.mesh.vertex_count } || 1)
         handle = @device.render_3d(frame, draws.size, edges: !edges.nil?, ssao: !ssao.nil?, scene_depth: needs_scene_depth) do |command, descriptors, uniforms, phase|
           if phase == 3
-            style = ssao.not_nil!
-            eye = frame.eye
-            values = frame.inverse_view_projection.to_a + [eye.x, eye.y, eye.z, style.samples.to_f32] +
-                     style.settings.to_a + [1_f32 / frame.target.width, 1_f32 / frame.target.height, 0_f32, 0_f32]
-            @device.draw_ssao_raw_3d(command, descriptors, uniforms, values)
+            block = ssao.not_nil!.uniforms(frame.inverse_view_projection, frame.eye, frame.target.width, frame.target.height, -1_f32)
+            @device.draw_ssao_raw_3d(command, descriptors, uniforms, block.bytes)
             next
           end
           if phase == 1
             if style = ssao
-              eye = frame.eye
-              values = frame.inverse_view_projection.to_a + [eye.x, eye.y, eye.z, style.samples.to_f32] +
-                       style.settings.to_a + [1_f32 / frame.target.width, 1_f32 / frame.target.height, 0_f32, 0_f32]
-              @device.draw_ssao_blur_3d(command, descriptors, uniforms, frame.target.format, values)
+              block = style.uniforms(frame.inverse_view_projection, frame.eye, frame.target.width, frame.target.height, -1_f32)
+              @device.draw_ssao_blur_3d(command, descriptors, uniforms, frame.target.format, block.bytes)
             end
             if style = edges
-              eye = frame.eye
-              values = frame.inverse_view_projection.to_a + [eye.x, eye.y, eye.z, style.depth_step] +
-                       style.settings(frame.outline_scale).to_a + style.premultiplied.to_a +
-                       [1_f32 / frame.target.width, 1_f32 / frame.target.height, 0_f32, 0_f32]
-              @device.draw_edges_3d(command, descriptors, uniforms, frame.target.format, values)
+              block = style.uniforms(frame.inverse_view_projection, frame.eye, frame.outline_scale,
+                frame.target.width, frame.target.height, -1_f32)
+              @device.draw_edges_3d(command, descriptors, uniforms, frame.target.format, block.bytes)
             end
             next
           end
