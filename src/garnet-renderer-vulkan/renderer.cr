@@ -264,7 +264,7 @@ module Garnet::Vulkan
     # `reflection`, `scene`, `ssao`, `edges`, `outline` and `2d`.
     def gpu_timings : Graphics::GPUTimings?
       check
-      return nil unless @device.timestamps?
+      return unless @device.timestamps?
       @gpu_timings ||= Graphics::GPUTimings.new
     end
 
@@ -276,13 +276,13 @@ module Garnet::Vulkan
     # The name a pass with *default* name is timed under, or `nil` while
     # timings are off.
     private def timing_label(default : String) : String?
-      return nil unless @gpu_timings.try(&.enabled?)
+      return unless @gpu_timings.try(&.enabled?)
       @pass_label || default
     end
 
     # The name a 3D *frame*'s mesh passes are timed under.
     private def timing_label_3d(frame : Graphics::Frame3D) : String?
-      return nil unless @gpu_timings.try(&.enabled?)
+      return unless @gpu_timings.try(&.enabled?)
       case frame.output
       in .depth? then "shadow"
       in .mask?  then "outline"

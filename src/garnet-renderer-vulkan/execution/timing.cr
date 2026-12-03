@@ -46,7 +46,7 @@ module Garnet::Vulkan::Execution
     # `nil` when the frame has no room left (that pass goes unmeasured).
     def reserve(cmd : V::CommandBuffer, count : Int32) : Int32?
       slot = @slots[@current]
-      return nil if slot.used + count > QUERIES
+      return if slot.used + count > QUERIES
       first = @current * QUERIES + slot.used
       slot.used += count
       cmd.reset_query_pool(@pool, first.to_u32, count.to_u32)
@@ -101,7 +101,7 @@ module Garnet::Vulkan::Execution
       ticks = Slice(UInt64).new(slot.used)
       code = VK.get_query_pool_results(@device.to_unsafe, @pool.to_unsafe, (index * QUERIES).to_u32, slot.used.to_u32,
         ticks.bytesize, ticks.to_unsafe.as(Void*), 8_u64, VK::QUERY_RESULT_64_BIT)
-      return nil if code == VK::NOT_READY
+      return if code == VK::NOT_READY
       V::Native.check(code, "vkGetQueryPoolResults")
       base = index * QUERIES
       slot.passes.map do |name, intervals|
