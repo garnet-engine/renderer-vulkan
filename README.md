@@ -23,6 +23,12 @@ The renderer is confined to its owner thread. Upload, rendering, readback and pr
 
 Requires Crystal 1.19.1+ and a Vulkan loader/driver. The 2D and 3D shaders are the SPIR-V that `garnet shaders build` generates into [graphics](../graphics/README.md#built-in-shader-programs) from one Slang source per program, so building needs no shader compiler. `scripts/check-vulkan gpu`, `parity` and `build` verify resources, compare all shared fixture channels against OpenGL within two byte levels, and build the window example. Run it with `GARNET_EXAMPLE_FRAMES=120 "${TMPDIR:-/tmp}/garnet-renderer-vulkan-example"`. Current hardware validation is macOS/MoltenVK; other OS, mobile and console targets are not yet validated.
 
+### Windows
+
+Building on Windows needs the MSVC toolchain and the [LunarG Vulkan SDK](https://vulkan.lunarg.com/sdk/home#windows). With `VULKAN_SDK` set, the Vulkan shard links `%VULKAN_SDK%\Lib\vulkan-1.lib` with no extra flags; see [its Windows setup](../vulkan.cr/README.md#windows). At run time, `vulkan-1.dll` comes from the GPU driver or the Vulkan runtime. Shaders ship as SPIR-V, so building needs no shader compiler.
+
+Windows CI runs the renderer, debug-view and texture-format specs on `windows-latest` against Mesa's lavapipe software driver, registered under `HKLM\SOFTWARE\Khronos\Vulkan\Drivers`. The OpenGL parity spec needs a GLFW window with an OpenGL context, so it runs in the Linux job. lavapipe's JIT can fault under x64 emulation on Windows on Arm; set `GALLIUM_NOSSE=1` there.
+
 ## Compressed and HDR textures
 
 Precomputed textures (KTX2 files from the texture importer, `.hdr`/`.exr`
