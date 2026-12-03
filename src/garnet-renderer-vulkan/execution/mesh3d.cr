@@ -98,10 +98,11 @@ module Garnet::Vulkan::Execution
     end
 
     # Bytes per vertex of each stream, by attribute location: position, UV,
-    # normal, joint indices, joint weights, color.
-    VERTEX_STRIDES_3D = {12_u32, 8_u32, 12_u32, 16_u32, 16_u32, 16_u32}
+    # normal, joint indices, joint weights, color and UV sets 1-3.
+    VERTEX_STRIDES_3D = {12_u32, 8_u32, 12_u32, 16_u32, 16_u32, 16_u32, 8_u32, 8_u32, 8_u32}
     VERTEX_FORMATS_3D = {VK::FORMAT_R32G32B32_SFLOAT, VK::FORMAT_R32G32_SFLOAT, VK::FORMAT_R32G32B32_SFLOAT,
-                         VK::FORMAT_R32G32B32A32_SFLOAT, VK::FORMAT_R32G32B32A32_SFLOAT, VK::FORMAT_R32G32B32A32_SFLOAT}
+                         VK::FORMAT_R32G32B32A32_SFLOAT, VK::FORMAT_R32G32B32A32_SFLOAT, VK::FORMAT_R32G32B32A32_SFLOAT,
+                         VK::FORMAT_R32G32_SFLOAT, VK::FORMAT_R32G32_SFLOAT, VK::FORMAT_R32G32_SFLOAT}
     PARAMETER_BINDING_3D = 9_u32
     PHYSICAL_MAPS_3D     = {"metallicRoughnessMap", "normalMap", "occlusionMap", "emissiveMap"}
 
@@ -485,7 +486,7 @@ module Garnet::Vulkan::Execution
     # vertex buffers by attribute location; `#zero_vertices_3d` stands in for
     # missing ones.
     def draw_3d(cmd : V::CommandBuffer, descriptors : V::DescriptorPool, uniforms : Array(Buffer),
-                batch : Graphics::DrawBatch3D, block : Bytes, parameters : Bytes?, streams : StaticArray(Buffer?, 6),
+                batch : Graphics::DrawBatch3D, block : Bytes, parameters : Bytes?, streams : StaticArray(Buffer?, 9),
                 indices : Buffer, texture : Texture, shadow : Texture, specular : Texture,
                 maps : Array(Tuple(Texture, Graphics::Sampler3D)), format : Graphics::ColorFormat,
                 program : Graphics::Fragment3D?, flip_cull : Bool = false, samples : Int32 = 1,
@@ -519,7 +520,7 @@ module Garnet::Vulkan::Execution
       cmd.bind_descriptor_sets(VK::PIPELINE_BIND_POINT_GRAPHICS, layout, 0_u32, [set], [] of UInt32)
       zeros = @zero_vertices_3d || raise ArgumentError.new("Reserve zero vertices before drawing")
       raise ArgumentError.new("Zero vertex buffer is smaller than the mesh") if zeros.size < draw.mesh.vertex_count * 16
-      cmd.bind_vertex_buffers(0_u32, streams.map { |stream| (stream || zeros).handle }.to_a, Array.new(6, 0_u64))
+      cmd.bind_vertex_buffers(0_u32, streams.map { |stream| (stream || zeros).handle }.to_a, Array.new(streams.size, 0_u64))
       cmd.bind_index_buffer(indices.handle, 0_u64, VK::INDEX_TYPE_UINT32)
       cmd.draw_indexed(draw.mesh.indices.size.to_u32, batch.size.to_u32, 0_u32, 0, 0_u32)
     end
