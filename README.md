@@ -42,6 +42,16 @@ Other formats are decoded to RGBA8 on the CPU before upload (ASTC on most
 desktop GPUs, for instance). `spec/texture_formats_spec.cr` compares each
 format's drawn mip levels with its CPU decoding.
 
+## Mesh vertex streams
+
+3D pipelines declare one vertex binding per stream, at locations 0-8:
+position, UV set 0, normal, joint indices and weights, colour, then
+`Mesh3D#extra_uvs` (UV sets 1-3) at 6-8. A mesh uploads only the streams it
+has; the renderer's shared zero buffer stands in for the rest. Materials
+pick a set per texture with `Material3D#uv_set` and `MaterialMap3D#uv_set`;
+see the [shared contract](../graphics/README.md#depth-tested-scenes).
+`spec/uv_sets_spec.cr` renders every set and an occlusion map on set 1.
+
 ## 3D multisampling
 
 A `Frame3D` whose target has `RenderTarget#msaa` above 1 renders into multisampled color and `D32_SFLOAT` attachments, with pipelines and render passes built for that sample count. The last subpass resolves color into the returned image. When SSAO, edge lines or soft materials read depth, the opaque pass resolves depth (sample 0) into the single-sampled depth image they sample. That pass is created with `vkCreateRenderPass2` and `VkSubpassDescriptionDepthStencilResolve`, so it needs a Vulkan 1.2 device; the instance requests 1.2. On 1.1 devices, frames that read depth render single-sampled. Counts outside the device's `framebufferColorSampleCounts` and `framebufferDepthSampleCounts` are lowered to the largest supported one.

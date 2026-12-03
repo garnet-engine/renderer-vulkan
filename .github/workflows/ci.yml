@@ -90,4 +90,4 @@ jobs:
       - name: Run Vulkan specs against lavapipe
         run: |
           CRYSTAL_PATH="src;$(crystal env CRYSTAL_PATH)" crystal spec \
-            spec/renderer_spec.cr spec/debug_views_spec.cr spec/texture_formats_spec.cr
+            spec/renderer_spec.cr spec/debug_views_spec.cr spec/texture_formats_spec.cr spec/uv_sets_spec.cr
