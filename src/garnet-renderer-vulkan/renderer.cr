@@ -36,6 +36,8 @@ module Garnet::Vulkan
 
     private def maintain_render_storage : Nil
       trim_resident_storage
+      # Without a surface there is no present: each outermost render is a frame.
+      end_gpu_frame unless @device.presents?
     end
 
     private def finish_cache_release : Nil
@@ -110,6 +112,7 @@ module Garnet::Vulkan
       # Presentation waits for the queue to go idle (the frame's fence), so
       # explicit releases from the previous frame are safe to free afterwards.
       release_cycle { render_scope { @device.present(prepare(texture).handle, width, height) } }
+      end_gpu_frame
       ::Vulkan.run_deferred_releases
       auto_collect
     end
@@ -184,7 +187,8 @@ module Garnet::Vulkan
       end
       handle = nil.as(Execution::Texture?)
       begin
-        handle = @device.begin_render(target.width, target.height, destination.try { |value| prepare(value).handle }, format: target.format)
+        handle = @device.begin_render(target.width, target.height, destination.try { |value| prepare(value).handle }, format: target.format,
+          label: timing_label("2d"))
         prepared.each do |entry|
           draw, positions, uvs, indices, native, mask_native, vertex_tint = entry
           material = draw.material
@@ -251,6 +255,72 @@ module Garnet::Vulkan
 
     # Releases the renderer's GPU resources on its owner thread. Repeated
     # calls have no effect; later rendering raises `Graphics::ClosedError`.
+    # This renderer's per-pass GPU timings, or `nil` when the device's
+    # graphics queue has no timestamps. While enabled, each pass writes a
+    # timestamp pair into a query pool ring-buffered over `Execution::GpuTimer::FRAMES`
+    # frames; a frame ends at `#present` (or, on a device without a
+    # surface, when an outermost render returns) and its milliseconds are
+    # published once its queries are available. Passes are named `shadow`,
+    # `reflection`, `scene`, `ssao`, `edges`, `outline` and `2d`.
+    def gpu_timings : Graphics::GPUTimings?
+      check
+      return unless @device.timestamps?
+      @gpu_timings ||= Graphics::GPUTimings.new
+    end
+
+    @gpu_timings : Graphics::GPUTimings?
+    # The name a nested pass is timed under, overriding its default (`2d`
+    # passes that build a shadow atlas or an outline count as those).
+    @pass_label : String?
+
+    # The name a pass with *default* name is timed under, or `nil` while
+    # timings are off.
+    private def timing_label(default : String) : String?
+      return unless @gpu_timings.try(&.enabled?)
+      @pass_label || default
+    end
+
+    # The name a 3D *frame*'s mesh passes are timed under.
+    private def timing_label_3d(frame : Graphics::Frame3D) : String?
+      return unless @gpu_timings.try(&.enabled?)
+      case frame.output
+      in .depth? then "shadow"
+      in .mask?  then "outline"
+      in .color? then frame.clip_plane ? "reflection" : "scene"
+      end
+    end
+
+    private def labelled(label : String, &)
+      previous = @pass_label
+      @pass_label = label
+      begin
+        yield
+      ensure
+        @pass_label = previous
+      end
+    end
+
+    private def render_shadow_3d(shadow : Graphics::Shadow3D) : Graphics::Texture
+      labelled("shadow") { super }
+    end
+
+    private def outline_3d(image : Graphics::Texture, mask : Graphics::Texture, target : Graphics::RenderTarget,
+                           style : Graphics::Outline3D, *, scratch : Bool = false) : Graphics::Texture
+      labelled("outline") { super }
+    end
+
+    # Ends a GPU timing frame: publishes every frame whose timestamps are
+    # back, or frees the queries once timings are turned off.
+    private def end_gpu_frame : Nil
+      timings = @gpu_timings || return
+      if timings.enabled?
+        @device.end_timing_frame { |passes| timings.publish(passes) }
+      elsif @device.timing?
+        @device.stop_timing
+        timings.clear
+      end
+    end
+
     def close
       return if @closed
       drop_releases
@@ -279,6 +349,14 @@ module Garnet::Vulkan
     # `Sampler#anisotropy` are clamped to it.
     def max_anisotropy : Int32
       @device.max_anisotropy.to_i
+    end
+
+    # Whether the wireframe debug view rasterizes triangle edges as lines
+    # (the device's `fillModeNonSolid` feature); without it, wireframe
+    # draws fill their triangles in the wireframe color.
+    def wireframe_lines? : Bool
+      check
+      @device.wireframe_3d?
     end
 
     # :nodoc:

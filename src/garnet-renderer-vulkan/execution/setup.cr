@@ -26,6 +26,7 @@ module Garnet::Vulkan::Execution
           end
           @physical = candidate
           @family = index.to_u32
+          @timestamp_bits = family.timestamp_valid_bits
           break
         end
         break if @physical
@@ -49,7 +50,9 @@ module Garnet::Vulkan::Execution
       features = V::PhysicalDeviceFeatures.new(
         sampler_anisotropy: supported.sampler_anisotropy != 0 ? 1_u32 : 0_u32,
         texture_compression_bc: supported.texture_compression_bc != 0 ? 1_u32 : 0_u32,
-        texture_compression_astc_ldr: supported.texture_compression_astc_ldr != 0 ? 1_u32 : 0_u32)
+        texture_compression_astc_ldr: supported.texture_compression_astc_ldr != 0 ? 1_u32 : 0_u32,
+        fill_mode_non_solid: supported.fill_mode_non_solid != 0 ? 1_u32 : 0_u32)
+      @wireframe_3d = supported.fill_mode_non_solid != 0
       if supported.sampler_anisotropy != 0
         @max_anisotropy = {@properties.limits.max_sampler_anisotropy, 1_f32}.max
       end

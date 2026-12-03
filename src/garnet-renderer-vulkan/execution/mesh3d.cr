@@ -49,7 +49,9 @@ module Garnet::Vulkan::Execution
     @bindings_3d : V::DescriptorSetLayout?
     @depth_3d : Texture?
     @scene_depth_3d : Texture?
-    @pipelines_3d = {} of Tuple(Graphics::ColorFormat, Graphics::Fragment3D?, Graphics::Alpha3D, Bool, Bool, Bool, Int32) => V::Pipeline
+    # Mesh pipelines by format, program, alpha mode, depth write, double
+    # sidedness, flipped culling, sample count and debug mode (`DebugMode3D`).
+    @pipelines_3d = {} of PipelineKey3D => V::Pipeline
     @samplers_3d = {} of Graphics::Sampler3D => V::Sampler
     @zero_vertices_3d : Buffer?
     # Render passes of a frame with edge lines, by format and phase (see `#render_3d`).
@@ -71,6 +73,29 @@ module Garnet::Vulkan::Execution
     # Whether render passes can resolve depth (Vulkan 1.2), which multisampled
     # frames need when SSAO, edge lines or materials read depth.
     @depth_resolve_3d = false
+    # Whether the device rasterizes polygons as lines (`fillModeNonSolid`),
+    # which the wireframe debug view uses; without it, wireframe draws solid.
+    getter? wireframe_3d = false
+
+    private alias PipelineKey3D = Tuple(Graphics::ColorFormat, Graphics::Fragment3D?, Graphics::Alpha3D, Bool, Bool, Bool, Int32, DebugMode3D)
+
+    # How the mesh pipelines of a debug view differ from the lit ones.
+    enum DebugMode3D
+      # The material's own state.
+      None
+      # Triangles rasterized as lines.
+      Wireframe
+      # Additive (ONE, ONE) blending with no depth test or writes.
+      Overdraw
+
+      def self.for(view : Graphics::DebugView3D) : self
+        case view
+        when .wireframe? then Wireframe
+        when .overdraw?  then Overdraw
+        else                  None
+        end
+      end
+    end
 
     # Bytes per vertex of each stream, by attribute location: position, UV,
     # normal, joint indices, joint weights, color.
@@ -110,8 +135,13 @@ module Garnet::Vulkan::Execution
     # multisampled color and depth: the last one resolves color into the
     # output and the opaque pass resolves depth into the single-sampled image
     # that SSAO, edge lines and scene-depth reads sample.
+    #
+    # The block draws each phase; phase 1 runs as two calls in one render
+    # pass, 1 for the SSAO blur and 4 for the edge lines. With a *label*, the
+    # mesh phases are timed under it and the SSAO and edge work as `ssao`
+    # and `edges` (see `#timer`).
     def render_3d(frame : Graphics::Frame3D, batches : Int32, edges = false, ssao = false, scene_depth = false,
-                  samples : Int32 = 1, & : V::CommandBuffer, V::DescriptorPool, Array(Buffer), Int32 ->) : Texture
+                  samples : Int32 = 1, label : String? = nil, & : V::CommandBuffer, V::DescriptorPool, Array(Buffer), Int32 ->) : Texture
       check
       raise Graphics::Error.new("Render already active") if @active
       target = frame.target
@@ -165,6 +195,7 @@ module Garnet::Vulkan::Execution
       clears = [V::ClearValue.new(color: color), V::ClearValue.new(depth_stencil: V::ClearDepthStencilValue.new(depth: 1_f32))]
       area = V::Rect2D.new(extent: V::Extent2D.new(width: target.width.to_u32, height: target.height.to_u32))
       command do |cmd|
+        clock = label && pass_clock_3d(cmd, phases, edges, ssao)
         phases.each_with_index do |phase, index|
           if phase == 2 && scene_depth
             copy_depth_3d(cmd, depth, scene_depth_tex)
@@ -173,9 +204,15 @@ module Garnet::Vulkan::Execution
             clear_values: phase == 1 || phase == 3 ? clears[0, 1] : clears), VK::SUBPASS_CONTENTS_INLINE)
           cmd.set_viewport(0_u32, [V::Viewport.new(width: target.width.to_f32, height: target.height.to_f32, max_depth: 1_f32)])
           cmd.set_scissor(0_u32, [area])
-          yield cmd, descriptors, uniforms, {phase, 0}.max
+          if phase == 1
+            timed_3d(clock, "ssao") { yield cmd, descriptors, uniforms, 1 } if ssao
+            timed_3d(clock, "edges") { yield cmd, descriptors, uniforms, 4 } if edges
+          else
+            timed_3d(clock, phase == 3 ? "ssao" : label || "scene") { yield cmd, descriptors, uniforms, {phase, 0}.max }
+          end
           cmd.end_render_pass
         end
+        clock.try &.finish
       end
       output
     rescue error
@@ -190,6 +227,24 @@ module Garnet::Vulkan::Execution
     end
 
     private alias EdgeShaders = Graphics::Shaders::Edges3D
+
+    # A clock over the queries one frame's *phases* need (two per timed
+    # span), or `nil` when the frame has no room left.
+    private def pass_clock_3d(cmd : V::CommandBuffer, phases : Array(Int32), edges : Bool, ssao : Bool) : PassClock?
+      count = phases.count { |phase| phase != 1 } * 2 + (edges ? 2 : 0) + (ssao ? 2 : 0)
+      timer = self.timer
+      first = timer.reserve(cmd, count) || return
+      PassClock.new(timer, cmd, first)
+    end
+
+    private def timed_3d(clock : PassClock?, name : String, &) : Nil
+      if clock
+        clock.time(name) { yield }
+      else
+        yield
+      end
+    end
+
     private alias SsaoShaders = Graphics::Shaders::Ssao3D
 
     # The framebuffer attachments of *phase* of a multisampled frame: the
@@ -433,7 +488,8 @@ module Garnet::Vulkan::Execution
                 batch : Graphics::DrawBatch3D, block : Bytes, parameters : Bytes?, streams : StaticArray(Buffer?, 6),
                 indices : Buffer, texture : Texture, shadow : Texture, specular : Texture,
                 maps : Array(Tuple(Texture, Graphics::Sampler3D)), format : Graphics::ColorFormat,
-                program : Graphics::Fragment3D?, flip_cull : Bool = false, samples : Int32 = 1) : Nil
+                program : Graphics::Fragment3D?, flip_cull : Bool = false, samples : Int32 = 1,
+                debug : DebugMode3D = DebugMode3D::None) : Nil
       draw = batch.draw
       material = draw.material
       layout = @layout_3d.not_nil!
@@ -454,9 +510,10 @@ module Garnet::Vulkan::Execution
       parameters.try { |values| writes << buffer_write_3d(set, PARAMETER_BINDING_3D, values, uniforms) }
       handle.update_descriptor_sets(writes, [] of V::CopyDescriptorSet)
       alpha_key = material.alpha.translucent? ? material.alpha : Graphics::Alpha3D::Opaque
-      key = {format, program, alpha_key, material.depth_write?, material.double_sided?, flip_cull, samples}
+      program = nil unless debug.none?
+      key = {format, program, alpha_key, material.depth_write?, material.double_sided?, flip_cull, samples, debug}
       unless @pipelines_3d.has_key?(key)
-        setup_pipelines_3d(@passes_3d[{format, samples}] ||= make_3d_pass(format, samples: samples), format, program, flip_cull, samples)
+        setup_pipelines_3d(@passes_3d[{format, samples}] ||= make_3d_pass(format, samples: samples), format, program, flip_cull, samples, debug)
       end
       cmd.bind_pipeline(VK::PIPELINE_BIND_POINT_GRAPHICS, @pipelines_3d[key])
       cmd.bind_descriptor_sets(VK::PIPELINE_BIND_POINT_GRAPHICS, layout, 0_u32, [set], [] of UInt32)
@@ -650,7 +707,7 @@ module Garnet::Vulkan::Execution
     end
 
     private def setup_pipelines_3d(pass, format : Graphics::ColorFormat, custom : Graphics::Fragment3D? = nil, flip_cull : Bool = false,
-                                   sample_count : Int32 = 1)
+                                   sample_count : Int32 = 1, debug : DebugMode3D = DebugMode3D::None)
       vertex_entry = Graphics::Shaders::Mesh3D::MESH3D_VERTEX
       vertex = shader_module(vertex_entry.spirv)
       fragment, entry = if custom
@@ -667,15 +724,22 @@ module Garnet::Vulkan::Execution
       viewport = V::PipelineViewportStateCreateInfo.new(viewport_count: 1_u32, scissor_count: 1_u32)
       samples = V::PipelineMultisampleStateCreateInfo.new(rasterization_samples: sample_count.to_u32)
       dynamic = V::PipelineDynamicStateCreateInfo.new(dynamic_states: [VK::DYNAMIC_STATE_VIEWPORT, VK::DYNAMIC_STATE_SCISSOR])
-      builds = {} of Tuple(Graphics::ColorFormat, Graphics::Fragment3D?, Graphics::Alpha3D, Bool, Bool, Bool, Int32) => V::Pipeline
+      builds = {} of PipelineKey3D => V::Pipeline
       front_face = flip_cull ? VK::FRONT_FACE_CLOCKWISE : VK::FRONT_FACE_COUNTER_CLOCKWISE
       {Graphics::Alpha3D::Opaque, Graphics::Alpha3D::Blend, Graphics::Alpha3D::Additive}.each do |alpha_mode|
         {false, true}.each do |depth_write|
           {false, true}.each do |double_sided|
-            raster = V::PipelineRasterizationStateCreateInfo.new(polygon_mode: VK::POLYGON_MODE_FILL,
+            raster = V::PipelineRasterizationStateCreateInfo.new(polygon_mode: polygon_mode_3d(debug),
               cull_mode: double_sided ? VK::CULL_MODE_NONE : VK::CULL_MODE_BACK_BIT, front_face: front_face, line_width: 1_f32)
-            depth = V::PipelineDepthStencilStateCreateInfo.new(depth_test_enable: 1_u32, depth_write_enable: depth_write ? 1_u32 : 0_u32, depth_compare_op: VK::COMPARE_OP_LESS)
-            blend_attachment = if alpha_mode.additive?
+            overdraw = debug.overdraw?
+            depth = V::PipelineDepthStencilStateCreateInfo.new(depth_test_enable: overdraw ? 0_u32 : 1_u32,
+              depth_write_enable: depth_write && !overdraw ? 1_u32 : 0_u32, depth_compare_op: VK::COMPARE_OP_LESS)
+            blend_attachment = if overdraw
+                                 V::PipelineColorBlendAttachmentState.new(blend_enable: 1_u32,
+                                   src_color_blend_factor: VK::BLEND_FACTOR_ONE, src_alpha_blend_factor: VK::BLEND_FACTOR_ONE,
+                                   dst_color_blend_factor: VK::BLEND_FACTOR_ONE, dst_alpha_blend_factor: VK::BLEND_FACTOR_ONE,
+                                   color_blend_op: VK::BLEND_OP_ADD, alpha_blend_op: VK::BLEND_OP_ADD, color_write_mask: 15_u32)
+                               elsif alpha_mode.additive?
                                  V::PipelineColorBlendAttachmentState.new(blend_enable: 1_u32,
                                    src_color_blend_factor: VK::BLEND_FACTOR_ONE, src_alpha_blend_factor: VK::BLEND_FACTOR_ZERO,
                                    dst_color_blend_factor: VK::BLEND_FACTOR_ONE, dst_alpha_blend_factor: VK::BLEND_FACTOR_ONE,
@@ -690,11 +754,16 @@ module Garnet::Vulkan::Execution
               viewport_state: viewport, rasterization_state: raster, multisample_state: samples, depth_stencil_state: depth,
               color_blend_state: V::PipelineColorBlendStateCreateInfo.new(attachments: [blend_attachment]), dynamic_state: dynamic,
               layout: @layout_3d.not_nil!, render_pass: pass)
-            builds[{format, custom, alpha_mode, depth_write, double_sided, flip_cull, sample_count}] = handle.create_graphics_pipelines([pipeline]).first
+            builds[{format, custom, alpha_mode, depth_write, double_sided, flip_cull, sample_count, debug}] = handle.create_graphics_pipelines([pipeline]).first
           end
         end
       end
       @pipelines_3d.merge!(builds)
+    end
+
+    # Line rasterization for the wireframe view where the device has it.
+    private def polygon_mode_3d(debug : DebugMode3D) : Int32
+      debug.wireframe? && wireframe_3d? ? VK::POLYGON_MODE_LINE : VK::POLYGON_MODE_FILL
     end
 
     private def depth_3d(width : Int32, height : Int32) : Texture

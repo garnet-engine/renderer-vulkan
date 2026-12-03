@@ -193,7 +193,10 @@ module Garnet::Vulkan::Execution
       end
     end
 
-    def begin_render(width : Int32, height : Int32, destination : Texture? = nil, *, format = Graphics::ColorFormat::RGBA8) : Texture
+    # Starts a 2D render pass into *destination* or a new texture. With a
+    # *label*, the pass is timed under that name (see `#timer`).
+    def begin_render(width : Int32, height : Int32, destination : Texture? = nil, *, format = Graphics::ColorFormat::RGBA8,
+                     label : String? = nil) : Texture
       check
       raise Graphics::Error.new("Render already active") if @active
       if destination
@@ -205,6 +208,7 @@ module Garnet::Vulkan::Execution
       framebuffer = handle.create_framebuffer(V::FramebufferCreateInfo.new(render_pass: render_pass, attachments: [output.view], width: width.to_u32, height: height.to_u32, layers: 1_u32))
       cmd = start_command
       @active, @active_output, @framebuffer, @active_format = cmd, output, framebuffer, format
+      start_timed_2d(cmd, label) if label
       area = V::Rect2D.new(extent: V::Extent2D.new(width: width.to_u32, height: height.to_u32))
       cmd.begin_render_pass(V::RenderPassBeginInfo.new(render_pass: render_pass, framebuffer: framebuffer, render_area: area, clear_values: [V::ClearValue.new]), VK::SUBPASS_CONTENTS_INLINE)
       cmd.bind_pipeline(VK::PIPELINE_BIND_POINT_GRAPHICS, pipeline_2d(format, Graphics::DirectBlend::SourceOver))
@@ -255,6 +259,7 @@ module Garnet::Vulkan::Execution
       check
       cmd = @active || raise Graphics::Error.new("No active render pass")
       cmd.end_render_pass
+      finish_timed_2d(cmd)
       complete(cmd)
     ensure
       abort_render
@@ -267,6 +272,24 @@ module Garnet::Vulkan::Execution
       @descriptors.clear
       @descriptor_used = 0
       @active_output = nil
+      @timed_2d = nil
+    end
+
+    # The label and first query of the active 2D pass when it is timed.
+    @timed_2d : Tuple(String, Int32)?
+
+    private def start_timed_2d(cmd : V::CommandBuffer, label : String) : Nil
+      timer = self.timer
+      first = timer.reserve(cmd, 2) || return
+      timer.stamp(cmd, first)
+      @timed_2d = {label, first}
+    end
+
+    private def finish_timed_2d(cmd : V::CommandBuffer) : Nil
+      label, first = @timed_2d || return
+      timer = self.timer
+      timer.stamp(cmd, first + 1)
+      timer.add(label, [{first, first + 1}])
     end
 
     def readback(texture : Texture) : Bytes
@@ -297,6 +320,7 @@ module Garnet::Vulkan::Execution
       abort_render
       close_surface
       close_3d
+      stop_timing
       # Drop ownership; native wrappers order destruction through parent references.
       @pipelines.clear
       @passes.clear

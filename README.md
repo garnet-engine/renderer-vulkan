@@ -40,6 +40,60 @@ format's drawn mip levels with its CPU decoding.
 
 A `Frame3D` whose target has `RenderTarget#msaa` above 1 renders into multisampled color and `D32_SFLOAT` attachments, with pipelines and render passes built for that sample count. The last subpass resolves color into the returned image. When SSAO, edge lines or soft materials read depth, the opaque pass resolves depth (sample 0) into the single-sampled depth image they sample. That pass is created with `vkCreateRenderPass2` and `VkSubpassDescriptionDepthStencilResolve`, so it needs a Vulkan 1.2 device; the instance requests 1.2. On 1.1 devices, frames that read depth render single-sampled. Counts outside the device's `framebufferColorSampleCounts` and `framebufferDepthSampleCounts` are lowered to the largest supported one.
 
+## Debug views and GPU timings
+
+A color `Frame3D` with a `debug_view` other than `Lit` (see
+[graphics](../graphics/README.md#debug-views-and-gpu-timings)) draws its main
+scene pass with the built-in mesh program for every batch, ignoring custom
+`Material3D#program`s. Shadow, depth and mask passes are unchanged.
+
+- `Wireframe` uses pipeline variants with `VK_POLYGON_MODE_LINE`. The device
+  enables `fillModeNonSolid` when it has it, and `renderer.wireframe_lines?`
+  reports it. Without it, wireframe triangles are filled.
+- `Overdraw` uses variants with additive (ONE, ONE) blending and the depth
+  test and depth writes off.
+- The other views change only the shader's debug-view uniform.
+
+These variants are cached with the ordinary mesh pipelines.
+
+`renderer.gpu_timings` returns a `Graphics::GPUTimings` when the graphics
+queue family has nonzero `timestampValidBits` (which
+`timestampComputeAndGraphics` guarantees) and `nil` otherwise. While it is
+disabled, rendering records no queries, and turning it off frees the
+query pool.
+
+While it is enabled, each pass writes a pair of `vkCmdWriteTimestamp`s into
+one query pool. The pool is ring-buffered over three frames, each with 256
+queries; a pass that doesn't fit in its frame goes unmeasured. A frame
+ends at `present`. On a device without a surface, it ends when an
+outermost `render` returns.
+
+Frames are read back with `vkGetQueryPoolResults` without WAIT, after their
+submissions have completed. A frame whose results aren't ready is retried
+at the next frame end and dropped when its slot comes round again. Ticks
+are masked to the valid bits and scaled by `timestampPeriod`, and are
+published in milliseconds once per resolved frame.
+
+Passes are named as follows:
+
+- `shadow`: shadow maps and their atlas.
+- `reflection`: color frames with a clip plane, as planar reflections render.
+- `scene`: the mesh passes.
+- `ssao`: raw occlusion plus blur.
+- `edges`: edge lines.
+- `outline`: the mask frame and outline composite.
+- `2d`: other 2D passes.
+
+```crystal
+if timings = renderer.gpu_timings
+  timings.enabled = true
+  # ... render and present frames ...
+  timings.latest.each { |pass| puts "#{pass.name}: #{pass.milliseconds.round(3)} ms" }
+end
+```
+
+`spec/debug_views_spec.cr` checks every view's pixels and the timed passes.
+
 ## Mixed composition
 
 This renderer also accepts `Graphics::Drawing`, including vector/mesh/image content, group opacity, alpha/luminance/inverted masks and viewport outputs. See [scene](../scene/README.md), [vector](../vector/README.md), and the [shared gallery](../graphics-testing/examples/composition.cr). Mask sampling and composition remain native GPU operations.

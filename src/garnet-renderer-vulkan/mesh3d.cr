@@ -22,7 +22,9 @@ module Garnet::Vulkan
           cascade_shadows: cascades, scene_env: frame.environment.scene_uniforms,
           shadow_view: shadow.try(&.shader_transform) || Garnet::Math::Mat4.identity,
           shadow: StaticArray[shadow.try(&.bias) || 0_f32, shadow.try(&.strength) || 0_f32, frame.output.value.to_f32, shadow.try(&.shader_mode) || 0_f32],
-          clip_plane: frame.clip_plane_uniform, inverse_view_projection: inv_vp, shadow_bottom_up: false)
+          clip_plane: frame.clip_plane_uniform, inverse_view_projection: inv_vp, shadow_bottom_up: false,
+          debug_view: frame.debug_view)
+        debug = Execution::Device::DebugMode3D.for(frame.debug_view)
         target = frame.target
         draws = (phases[0] + phases[1]).map do |batch|
           draw = batch.draw
@@ -38,7 +40,8 @@ module Garnet::Vulkan
             premultiplied: texture.info.alpha_mode.premultiplied?, base_bottom_up: false, map_flags: map_flags,
             outline: StaticArray[frame.outline_pixels(material), 2_f32 / target.width, 2_f32 / target.height, material.outline_distance],
             scene_depth_params: StaticArray[1_f32 / target.width, 1_f32 / target.height, material.soft_depth, -1_f32]).dup
-          program = frame.output.color? ? material.program : nil
+          # Debug views draw every batch with the built-in program.
+          program = frame.output.color? && frame.debug_view.lit? ? material.program : nil
           parameters = program && material.parameters.try(&.bytes)
           maps = material.physical_maps.map { |map| {prepare(map.try(&.texture) || Graphics::Drawing.white).handle,
                                                      map.try(&.sampler) || Graphics::Sampler3D.new} }.to_a
@@ -47,7 +50,7 @@ module Garnet::Vulkan
         @device.zero_vertices_3d(draws.max_of? { |entry| entry[0].draw.mesh.vertex_count } || 1)
         samples = @device.supported_msaa_3d(frame.msaa, reads_depth: !edges.nil? || !ssao.nil? || needs_scene_depth)
         handle = @device.render_3d(frame, draws.size, edges: !edges.nil?, ssao: !ssao.nil?, scene_depth: needs_scene_depth,
-          samples: samples) do |command, descriptors, uniforms, phase|
+          samples: samples, label: timing_label_3d(frame)) do |command, descriptors, uniforms, phase|
           if phase == 3
             block = ssao.not_nil!.uniforms(frame.inverse_view_projection, frame.eye, frame.target.width, frame.target.height, -1_f32)
             @device.draw_ssao_raw_3d(command, descriptors, uniforms, block.bytes)
@@ -58,6 +61,9 @@ module Garnet::Vulkan
               block = style.uniforms(frame.inverse_view_projection, frame.eye, frame.target.width, frame.target.height, -1_f32)
               @device.draw_ssao_blur_3d(command, descriptors, uniforms, frame.target.format, block.bytes, samples)
             end
+            next
+          end
+          if phase == 4
             if style = edges
               block = style.uniforms(frame.inverse_view_projection, frame.eye, frame.outline_scale,
                 frame.target.width, frame.target.height, -1_f32)
@@ -68,7 +74,8 @@ module Garnet::Vulkan
           draws.each_with_index do |(batch, block, parameters, streams, indices, texture, maps, program), index|
             next if (phase == 0) != (index < split)
             @device.draw_3d(command, descriptors, uniforms, batch, block, parameters, streams, indices, texture.handle,
-              shadow_texture.handle, specular.handle, maps, frame.target.format, program, flip_cull: frame.flip_cull?, samples: samples)
+              shadow_texture.handle, specular.handle, maps, frame.target.format, program, flip_cull: frame.flip_cull?, samples: samples,
+              debug: debug)
           end
         end
         info = Graphics::ImageInfo.new(target.width, target.height, color_space: Graphics::ColorSpace::Linear,
