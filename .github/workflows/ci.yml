@@ -38,3 +38,56 @@ jobs:
 
       - name: Run specs
         run: xvfb-run -a env CRYSTAL_PATH="src:$(crystal env CRYSTAL_PATH)" crystal spec
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      MESA_VERSION: "26.3.1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: 1.19.1
+
+      # VULKAN_SDK points vulkan.cr at vulkan-1.lib; the runtime provides
+      # the loader, vulkan-1.dll.
+      - name: Install the Vulkan SDK
+        uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          vulkan_version: 1.4.321.1
+          install_runtime: true
+          cache: true
+          stripdown: true
+
+      - name: Add the Vulkan loader to PATH
+        run: |
+          sdk="$(cygpath -u "$VULKAN_SDK")"
+          loader="$(find "$sdk" "$(dirname "$sdk")" -iname vulkan-1.dll -path '*64*' 2>/dev/null | head -n 1)"
+          test -n "$loader" || loader="$(find "$sdk" "$(dirname "$sdk")" -iname vulkan-1.dll 2>/dev/null | head -n 1)"
+          test -n "$loader"
+          echo "$(dirname "$loader")" >> "$GITHUB_PATH"
+
+      # The runners have no GPU. Mesa's lavapipe is a software Vulkan
+      # driver; elevated processes ignore VK_DRIVER_FILES, so it is
+      # registered with the loader in the registry instead.
+      - name: Install Mesa lavapipe
+        run: |
+          curl -fsSL -o mesa.7z "https://github.com/pal1000/mesa-dist-win/releases/download/${MESA_VERSION}/mesa3d-${MESA_VERSION}-release-msvc.7z"
+          7z x -y -o"$RUNNER_TEMP/mesa" mesa.7z > /dev/null
+          icd="$(cygpath -w "$RUNNER_TEMP/mesa/x64/lvp_icd.x86_64.json")"
+          MSYS2_ARG_CONV_EXCL='*' reg add 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /v "$icd" /t REG_DWORD /d 0 /f
+
+      - name: Install shards
+        run: shards install
+
+      # spec/parity_spec.cr also needs an OpenGL context through GLFW; it
+      # runs in the Linux job.
+      - name: Run Vulkan specs against lavapipe
+        run: |
+          CRYSTAL_PATH="src;$(crystal env CRYSTAL_PATH)" crystal spec \
+            spec/renderer_spec.cr spec/debug_views_spec.cr spec/texture_formats_spec.cr
