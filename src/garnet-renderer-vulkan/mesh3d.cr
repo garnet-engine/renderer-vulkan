@@ -11,7 +11,7 @@ module Garnet::Vulkan
         edges = frame.edges if frame.output.color?
         ssao = frame.ssao if frame.output.color?
         batches = Graphics::DrawBatch3D.collect(resolve_draws_3d(frame))
-        needs_scene_depth = frame.output.color? && batches.any? { |b| b.draw.material.reads_scene_depth? }
+        needs_scene_depth = frame.output.color? && batches.any? { |batch| batch.draw.material.reads_scene_depth? }
         inv_vp = needs_scene_depth ? frame.inverse_view_projection : (frame.view_projection.inverse? || Garnet::Math::Mat4.identity)
         phases = (edges || ssao || needs_scene_depth) ? Graphics::DrawBatch3D.edge_phases(batches) : {batches, [] of Graphics::DrawBatch3D}
         split = phases[0].size
@@ -76,7 +76,7 @@ module Garnet::Vulkan
           draws.each_with_index do |(batch, block, parameters, streams, indices, texture, maps, program), index|
             next if (phase == 0) != (index < split)
             @device.draw_3d(command, descriptors, uniforms, batch, block, parameters, streams, indices, texture.handle,
-              shadow_texture.handle, specular.handle, maps, frame.target.format, program, flip_cull: frame.flip_cull?, samples: samples,
+              shadow_texture.handle, specular.handle, maps, prepare(Graphics::Drawing.white).handle, frame.target.format, program, flip_cull: frame.flip_cull?, samples: samples,
               debug: debug)
           end
         end
