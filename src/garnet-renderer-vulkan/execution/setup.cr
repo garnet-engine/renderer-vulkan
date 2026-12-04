@@ -138,7 +138,7 @@ module Garnet::Vulkan::Execution
     private def setup_2d_pipelines(format : Graphics::ColorFormat, fragment_stage : Graphics::Draw2DFragment) : Nil
       render_pass = pass_2d(format)
       vertex_entry = Graphics::Shaders::Draw2D::DRAW2D_VERTEX
-      fragment_entry = fragment_stage.entry
+      fragment_entry = fragment_stage.shader
       vertex = shader_module(vertex_entry.spirv)
       fragment = shader_module(fragment_entry.spirv)
       stages = [
@@ -186,14 +186,15 @@ module Garnet::Vulkan::Execution
     private def setup_pipeline
       @pass = pass_2d(Graphics::ColorFormat::RGBA8)
       # The bindings of `Graphics::Shaders::Draw2D` (shared by every 2D
-      # fragment stage): image, mask, the Draw2D block (read by both stages)
-      # and the vertex tint.
+      # fragment stage): image, mask, the Draw2D block (read by both stages),
+      # the vertex tint and the fragment stage's own parameter block.
       both = VK::SHADER_STAGE_VERTEX_BIT | VK::SHADER_STAGE_FRAGMENT_BIT
       bindings = V::DescriptorSetLayoutCreateInfo.new(bindings: [
         V::DescriptorSetLayoutBinding.new(binding: 0_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_FRAGMENT_BIT),
         V::DescriptorSetLayoutBinding.new(binding: 1_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_FRAGMENT_BIT),
         V::DescriptorSetLayoutBinding.new(binding: 2_u32, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptor_count: 1_u32, stage_flags: both),
         V::DescriptorSetLayoutBinding.new(binding: 3_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_VERTEX_BIT),
+        V::DescriptorSetLayoutBinding.new(binding: PARAMS_BINDING_2D, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_FRAGMENT_BIT),
       ])
       @bindings = handle.create_descriptor_set_layout(bindings)
       layout = V::PipelineLayoutCreateInfo.new(set_layouts: [self.bindings])
