@@ -1,5 +1,8 @@
 module Garnet::Vulkan::Execution
   class Device
+    # Every 2D fragment stage's own parameter block shares this binding.
+    PARAMS_BINDING_2D = Graphics::Draw2DUniforms::PARAMS_BINDING.to_u32
+
     getter? closed = false
     @passes = {} of Graphics::ColorFormat => V::RenderPass
     # 2D pipelines by format, fragment stage and blend mode, built per
@@ -223,10 +226,12 @@ module Garnet::Vulkan::Execution
     end
 
     # Encodes one 2D draw. *uniforms* is the packed
-    # `Graphics::Shaders::Draw2D::Draw2D` block (`Graphics::Draw2DUniforms`)
-    # and *fragment* the stage that draws it (`Graphics::Draw2DFragment.for`).
+    # `Graphics::Shaders::Draw2D::Draw2D` block (`Graphics::Draw2DUniforms`),
+    # *fragment* the stage that draws it (`Graphics::Draw2DFragment.for`) and
+    # *params* that stage's parameter block (`Graphics::Draw2DUniforms#params`;
+    # empty for a stage without one, which leaves its binding unwritten).
     def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, uniforms : Bytes, sampler : Graphics::Sampler, mask : Texture? = nil, *, vertex_tint : Texture, blend = Graphics::DirectBlend::SourceOver,
-             fragment = Graphics::Draw2DFragment::Draw)
+             fragment = Graphics::Draw2DFragment::Draw, params : Bytes = Bytes.empty)
       check
       cmd = @active || raise Graphics::Error.new("No active render pass")
       raise ArgumentError.new("Expected a #{Graphics::Shaders::Draw2D::Draw2D::SIZE}-byte Draw2D block") unless uniforms.size == Graphics::Shaders::Draw2D::Draw2D::SIZE
@@ -234,7 +239,7 @@ module Garnet::Vulkan::Execution
       raise ArgumentError.new("Cannot sample the active render target") if @active_output.try(&.same?(texture))
       if @descriptors.empty? || @descriptor_used == 256
         size = V::DescriptorPoolSize.new(type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 768_u32)
-        @descriptors << handle.create_descriptor_pool(V::DescriptorPoolCreateInfo.new(max_sets: 256_u32, pool_sizes: [size, V::DescriptorPoolSize.new(type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptor_count: 256_u32)]))
+        @descriptors << handle.create_descriptor_pool(V::DescriptorPoolCreateInfo.new(max_sets: 256_u32, pool_sizes: [size, V::DescriptorPoolSize.new(type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptor_count: 512_u32)]))
         @descriptor_used = 0
       end
       set = handle.allocate_descriptor_sets(V::DescriptorSetAllocateInfo.new(descriptor_pool: @descriptors.last, set_layouts: [bindings])).first
@@ -250,8 +255,15 @@ module Garnet::Vulkan::Execution
         buffer_info: [V::DescriptorBufferInfo.new(buffer: buffer.handle, range: uniforms.size.to_u64)])
       tint_info = V::DescriptorImageInfo.new(sampler: nearest, image_view: vertex_tint.view, image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
       tint_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: 3_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [tint_info])
+      writes = [write, mask_write, block_write, tint_write]
+      unless params.empty?
+        params_buffer = allocate_buffer(params.size.to_u64, VK::BUFFER_USAGE_UNIFORM_BUFFER_BIT, host: true)
+        copy_host(params_buffer, params, write: true)
+        writes << V::WriteDescriptorSet.new(dst_set: set, dst_binding: PARAMS_BINDING_2D, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+          buffer_info: [V::DescriptorBufferInfo.new(buffer: params_buffer.handle, range: params.size.to_u64)])
+      end
       cmd.bind_pipeline(VK::PIPELINE_BIND_POINT_GRAPHICS, pipeline_2d(@active_format, fragment, blend))
-      handle.update_descriptor_sets([write, mask_write, block_write, tint_write], [] of V::CopyDescriptorSet)
+      handle.update_descriptor_sets(writes, [] of V::CopyDescriptorSet)
 
       cmd.bind_descriptor_sets(VK::PIPELINE_BIND_POINT_GRAPHICS, layout, 0_u32, [set], [] of UInt32)
       cmd.bind_vertex_buffers(0_u32, [positions.handle, uvs.handle], [0_u64, 0_u64])
