@@ -126,17 +126,19 @@ module Garnet::Vulkan::Execution
       @passes[format] ||= make_2d_pass(format)
     end
 
-    private def pipeline_2d(format : Graphics::ColorFormat, mode : Graphics::DirectBlend) : V::Pipeline
-      @pipelines[{format, mode}]? || begin
-        setup_2d_pipelines(format)
-        @pipelines[{format, mode}]
+    private def pipeline_2d(format : Graphics::ColorFormat, fragment : Graphics::Draw2DFragment, mode : Graphics::DirectBlend) : V::Pipeline
+      @pipelines[{format, fragment, mode}]? || begin
+        setup_2d_pipelines(format, fragment)
+        @pipelines[{format, fragment, mode}]
       end
     end
 
-    private def setup_2d_pipelines(format : Graphics::ColorFormat) : Nil
+    # Builds the pipelines of 2D stage *fragment* for *format*, one per
+    # blend mode, all paired with `DRAW2D_VERTEX` over the one layout.
+    private def setup_2d_pipelines(format : Graphics::ColorFormat, fragment_stage : Graphics::Draw2DFragment) : Nil
       render_pass = pass_2d(format)
       vertex_entry = Graphics::Shaders::Draw2D::DRAW2D_VERTEX
-      fragment_entry = Graphics::Shaders::Draw2D::DRAW2D_FRAGMENT
+      fragment_entry = fragment_stage.entry
       vertex = shader_module(vertex_entry.spirv)
       fragment = shader_module(fragment_entry.spirv)
       stages = [
@@ -177,14 +179,15 @@ module Garnet::Vulkan::Execution
                                        end
         blend.dst_alpha_blend_factor = mode.additive? ? VK::BLEND_FACTOR_ONE : VK::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
         pipeline.color_blend_state = V::PipelineColorBlendStateCreateInfo.new(attachments: [blend])
-        @pipelines[{format, mode}] = handle.create_graphics_pipelines([pipeline]).first
+        @pipelines[{format, fragment_stage, mode}] = handle.create_graphics_pipelines([pipeline]).first
       end
     end
 
     private def setup_pipeline
       @pass = pass_2d(Graphics::ColorFormat::RGBA8)
-      # The bindings of `Graphics::Shaders::Draw2D`: image, mask, the Draw2D
-      # block (read by both stages) and the vertex tint.
+      # The bindings of `Graphics::Shaders::Draw2D` (shared by every 2D
+      # fragment stage): image, mask, the Draw2D block (read by both stages)
+      # and the vertex tint.
       both = VK::SHADER_STAGE_VERTEX_BIT | VK::SHADER_STAGE_FRAGMENT_BIT
       bindings = V::DescriptorSetLayoutCreateInfo.new(bindings: [
         V::DescriptorSetLayoutBinding.new(binding: 0_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_FRAGMENT_BIT),
@@ -195,7 +198,7 @@ module Garnet::Vulkan::Execution
       @bindings = handle.create_descriptor_set_layout(bindings)
       layout = V::PipelineLayoutCreateInfo.new(set_layouts: [self.bindings])
       @layout = handle.create_pipeline_layout(layout)
-      setup_2d_pipelines(Graphics::ColorFormat::RGBA8)
+      setup_2d_pipelines(Graphics::ColorFormat::RGBA8, Graphics::Draw2DFragment::Draw)
     end
   end
 end

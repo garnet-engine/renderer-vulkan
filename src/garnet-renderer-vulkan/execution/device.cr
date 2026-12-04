@@ -2,7 +2,9 @@ module Garnet::Vulkan::Execution
   class Device
     getter? closed = false
     @passes = {} of Graphics::ColorFormat => V::RenderPass
-    @pipelines = {} of Tuple(Graphics::ColorFormat, Graphics::DirectBlend) => V::Pipeline
+    # 2D pipelines by format, fragment stage and blend mode, built per
+    # format and stage on first use.
+    @pipelines = {} of Tuple(Graphics::ColorFormat, Graphics::Draw2DFragment, Graphics::DirectBlend) => V::Pipeline
     @family = 0_u32
     @properties = V::PhysicalDeviceProperties.new
     @memory = V::PhysicalDeviceMemoryProperties.new
@@ -211,7 +213,7 @@ module Garnet::Vulkan::Execution
       start_timed_2d(cmd, label) if label
       area = V::Rect2D.new(extent: V::Extent2D.new(width: width.to_u32, height: height.to_u32))
       cmd.begin_render_pass(V::RenderPassBeginInfo.new(render_pass: render_pass, framebuffer: framebuffer, render_area: area, clear_values: [V::ClearValue.new]), VK::SUBPASS_CONTENTS_INLINE)
-      cmd.bind_pipeline(VK::PIPELINE_BIND_POINT_GRAPHICS, pipeline_2d(format, Graphics::DirectBlend::SourceOver))
+      cmd.bind_pipeline(VK::PIPELINE_BIND_POINT_GRAPHICS, pipeline_2d(format, Graphics::Draw2DFragment::Draw, Graphics::DirectBlend::SourceOver))
       cmd.set_viewport(0_u32, [V::Viewport.new(width: width.to_f32, height: height.to_f32, max_depth: 1_f32)])
       cmd.set_scissor(0_u32, [area])
       output
@@ -221,8 +223,10 @@ module Garnet::Vulkan::Execution
     end
 
     # Encodes one 2D draw. *uniforms* is the packed
-    # `Graphics::Shaders::Draw2D::Draw2D` block (`Graphics::Draw2DUniforms`).
-    def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, uniforms : Bytes, sampler : Graphics::Sampler, mask : Texture? = nil, *, vertex_tint : Texture, blend = Graphics::DirectBlend::SourceOver)
+    # `Graphics::Shaders::Draw2D::Draw2D` block (`Graphics::Draw2DUniforms`)
+    # and *fragment* the stage that draws it (`Graphics::Draw2DFragment.for`).
+    def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, uniforms : Bytes, sampler : Graphics::Sampler, mask : Texture? = nil, *, vertex_tint : Texture, blend = Graphics::DirectBlend::SourceOver,
+             fragment = Graphics::Draw2DFragment::Draw)
       check
       cmd = @active || raise Graphics::Error.new("No active render pass")
       raise ArgumentError.new("Expected a #{Graphics::Shaders::Draw2D::Draw2D::SIZE}-byte Draw2D block") unless uniforms.size == Graphics::Shaders::Draw2D::Draw2D::SIZE
@@ -246,7 +250,7 @@ module Garnet::Vulkan::Execution
         buffer_info: [V::DescriptorBufferInfo.new(buffer: buffer.handle, range: uniforms.size.to_u64)])
       tint_info = V::DescriptorImageInfo.new(sampler: nearest, image_view: vertex_tint.view, image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
       tint_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: 3_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [tint_info])
-      cmd.bind_pipeline(VK::PIPELINE_BIND_POINT_GRAPHICS, pipeline_2d(@active_format, blend))
+      cmd.bind_pipeline(VK::PIPELINE_BIND_POINT_GRAPHICS, pipeline_2d(@active_format, fragment, blend))
       handle.update_descriptor_sets([write, mask_write, block_write, tint_write], [] of V::CopyDescriptorSet)
 
       cmd.bind_descriptor_sets(VK::PIPELINE_BIND_POINT_GRAPHICS, layout, 0_u32, [set], [] of UInt32)
