@@ -490,10 +490,13 @@ module Garnet::Vulkan::Execution
     # *parameters*, its material's parameter block. *streams* holds the
     # vertex buffers by attribute location; `#zero_vertices_3d` stands in for
     # missing ones, and *blank* for every texture binding nothing else fills.
+    # *lightmap* is the material's baked lightmap, if any, sampled with
+    # *lightmap_sampler*.
     def draw_3d(cmd : V::CommandBuffer, descriptors : V::DescriptorPool, uniforms : Array(Buffer),
                 batch : Graphics::DrawBatch3D, block : Bytes, parameters : Bytes?, streams : StaticArray(Buffer?, 9),
                 indices : Buffer, texture : Texture, shadow : Texture, specular : Texture,
-                maps : Array(Tuple(Texture, Graphics::Sampler3D)), blank : Texture, format : Graphics::ColorFormat,
+                maps : Array(Tuple(Texture, Graphics::Sampler3D)), blank : Texture,
+                lightmap : Texture?, lightmap_sampler : Graphics::Sampler3D, format : Graphics::ColorFormat,
                 program : Graphics::Fragment3D?, flip_cull : Bool = false, samples : Int32 = 1,
                 debug : DebugMode3D = DebugMode3D::None) : Nil
       draw = batch.draw
@@ -515,6 +518,10 @@ module Garnet::Vulkan::Execution
       end
       filled = {"base", "shadowImage", "specularImage", "sceneDepthImage"}.map { |name| bindings[name].to_u32 }.to_a
       maps.size.times { |index| filled << bindings[PHYSICAL_MAPS_3D[index]].to_u32 }
+      if baked = lightmap
+        writes << image_write_3d(set, bindings["lightmapImage"], sampler_3d(lightmap_sampler.for_levels(baked.levels)), baked.view)
+        filled << bindings["lightmapImage"].to_u32
+      end
       IMAGE_BINDINGS_3D.each do |binding|
         writes << image_write_3d(set, binding, sampler_3d(Graphics::Sampler3D.new), blank.view) unless filled.includes?(binding)
       end

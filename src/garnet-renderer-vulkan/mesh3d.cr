@@ -75,8 +75,15 @@ module Garnet::Vulkan
           end
           draws.each_with_index do |(batch, block, parameters, streams, indices, texture, maps, program), index|
             next if (phase == 0) != (index < split)
+            lightmap_texture = nil
+            lightmap_sampler = Graphics::Sampler3D.new
+            if baked = batch.draw.material.lightmap
+              lightmap_texture = prepare(baked.texture).handle
+              lightmap_sampler = baked.sampler
+            end
             @device.draw_3d(command, descriptors, uniforms, batch, block, parameters, streams, indices, texture.handle,
-              shadow_texture.handle, specular.handle, maps, prepare(Graphics::Drawing.white).handle, frame.target.format, program, flip_cull: frame.flip_cull?, samples: samples,
+              shadow_texture.handle, specular.handle, maps, prepare(Graphics::Drawing.white).handle,
+              lightmap_texture, lightmap_sampler, frame.target.format, program, flip_cull: frame.flip_cull?, samples: samples,
               debug: debug)
           end
         end
