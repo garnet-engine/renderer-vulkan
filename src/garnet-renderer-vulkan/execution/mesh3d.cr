@@ -105,6 +105,11 @@ module Garnet::Vulkan::Execution
                          VK::FORMAT_R32G32_SFLOAT, VK::FORMAT_R32G32_SFLOAT, VK::FORMAT_R32G32_SFLOAT}
     PARAMETER_BINDING_3D = 9_u32
     PHYSICAL_MAPS_3D     = {"metallicRoughnessMap", "normalMap", "occlusionMap", "emissiveMap"}
+    # Every texture binding the 3D programs declare, from the generated
+    # interface, so a texture graphics adds gets a slot in the layout.
+    IMAGE_BINDINGS_3D = Graphics::Shaders::Mesh3D::HLSL_REGISTERS.compact_map do |(name, kind, _, _)|
+      Graphics::Shaders::Mesh3D::BINDINGS[name].to_u32 if kind == :srv
+    end.uniq!.sort!
 
     # A zero-filled vertex buffer at least *vertices* × 16 bytes long, which
     # stands in for the streams a mesh lacks. Call it before recording a
@@ -187,7 +192,7 @@ module Garnet::Vulkan::Execution
       uniforms = [] of Buffer
       count = {batches.to_u32, 1_u32}.max + (edges ? 1_u32 : 0_u32) + (ssao ? 2_u32 : 0_u32)
       sizes = [
-        V::DescriptorPoolSize.new(type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: count * 8),
+        V::DescriptorPoolSize.new(type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: count * IMAGE_BINDINGS_3D.size.to_u32),
         V::DescriptorPoolSize.new(type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptor_count: count * 2),
       ]
       descriptors = handle.create_descriptor_pool(V::DescriptorPoolCreateInfo.new(max_sets: count, pool_sizes: sizes))
@@ -484,11 +489,11 @@ module Garnet::Vulkan::Execution
     # Draws *batch* with *block*, its packed Draw3D uniforms, and
     # *parameters*, its material's parameter block. *streams* holds the
     # vertex buffers by attribute location; `#zero_vertices_3d` stands in for
-    # missing ones.
+    # missing ones, and *blank* for every texture binding nothing else fills.
     def draw_3d(cmd : V::CommandBuffer, descriptors : V::DescriptorPool, uniforms : Array(Buffer),
                 batch : Graphics::DrawBatch3D, block : Bytes, parameters : Bytes?, streams : StaticArray(Buffer?, 9),
                 indices : Buffer, texture : Texture, shadow : Texture, specular : Texture,
-                maps : Array(Tuple(Texture, Graphics::Sampler3D)), format : Graphics::ColorFormat,
+                maps : Array(Tuple(Texture, Graphics::Sampler3D)), blank : Texture, format : Graphics::ColorFormat,
                 program : Graphics::Fragment3D?, flip_cull : Bool = false, samples : Int32 = 1,
                 debug : DebugMode3D = DebugMode3D::None) : Nil
       draw = batch.draw
@@ -507,6 +512,11 @@ module Garnet::Vulkan::Execution
       ]
       maps.each_with_index do |(map, settings), index|
         writes << image_write_3d(set, bindings[PHYSICAL_MAPS_3D[index]], sampler_3d(settings.for_levels(map.levels)), map.view)
+      end
+      filled = {"base", "shadowImage", "specularImage", "sceneDepthImage"}.map { |name| bindings[name].to_u32 }.to_a
+      maps.size.times { |index| filled << bindings[PHYSICAL_MAPS_3D[index]].to_u32 }
+      IMAGE_BINDINGS_3D.each do |binding|
+        writes << image_write_3d(set, binding, sampler_3d(Graphics::Sampler3D.new), blank.view) unless filled.includes?(binding)
       end
       parameters.try { |values| writes << buffer_write_3d(set, PARAMETER_BINDING_3D, values, uniforms) }
       handle.update_descriptor_sets(writes, [] of V::CopyDescriptorSet)
@@ -694,7 +704,8 @@ module Garnet::Vulkan::Execution
         V::DescriptorSetLayoutBinding.new(binding: 2_u32, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER,
           descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_VERTEX_BIT | VK::SHADER_STAGE_FRAGMENT_BIT),
       ]
-      (3_u32..8_u32).each do |binding|
+      IMAGE_BINDINGS_3D.each do |binding|
+        next if binding <= 1
         bindings << V::DescriptorSetLayoutBinding.new(binding: binding, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
           descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_FRAGMENT_BIT)
       end

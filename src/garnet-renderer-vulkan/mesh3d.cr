@@ -76,7 +76,7 @@ module Garnet::Vulkan
           draws.each_with_index do |(batch, block, parameters, streams, indices, texture, maps, program), index|
             next if (phase == 0) != (index < split)
             @device.draw_3d(command, descriptors, uniforms, batch, block, parameters, streams, indices, texture.handle,
-              shadow_texture.handle, specular.handle, maps, frame.target.format, program, flip_cull: frame.flip_cull?, samples: samples,
+              shadow_texture.handle, specular.handle, maps, prepare(Graphics::Drawing.white).handle, frame.target.format, program, flip_cull: frame.flip_cull?, samples: samples,
               debug: debug)
           end
         end
