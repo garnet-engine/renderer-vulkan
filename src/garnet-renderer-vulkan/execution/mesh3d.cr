@@ -77,7 +77,7 @@ module Garnet::Vulkan::Execution
     # which the wireframe debug view uses; without it, wireframe draws solid.
     getter? wireframe_3d = false
 
-    private alias PipelineKey3D = Tuple(Graphics::ColorFormat, Graphics::Fragment3D?, Graphics::Alpha3D, Bool, Bool, Bool, Int32, DebugMode3D)
+    private alias PipelineKey3D = Tuple(Graphics::ColorFormat, Graphics::Vertex3D?, Graphics::Fragment3D?, Graphics::Alpha3D, Bool, Bool, Bool, Int32, DebugMode3D)
 
     # How the mesh pipelines of a debug view differ from the lit ones.
     enum DebugMode3D
@@ -98,11 +98,12 @@ module Garnet::Vulkan::Execution
     end
 
     # Bytes per vertex of each stream, by attribute location: position, UV,
-    # normal, joint indices, joint weights, color and UV sets 1-3.
-    VERTEX_STRIDES_3D = {12_u32, 8_u32, 12_u32, 16_u32, 16_u32, 16_u32, 8_u32, 8_u32, 8_u32}
+    # normal, joint indices, joint weights, color, UV sets 1-3, and tangent (location 9).
+    VERTEX_STRIDES_3D = {12_u32, 8_u32, 12_u32, 16_u32, 16_u32, 16_u32, 8_u32, 8_u32, 8_u32, 16_u32}
     VERTEX_FORMATS_3D = {VK::FORMAT_R32G32B32_SFLOAT, VK::FORMAT_R32G32_SFLOAT, VK::FORMAT_R32G32B32_SFLOAT,
                          VK::FORMAT_R32G32B32A32_SFLOAT, VK::FORMAT_R32G32B32A32_SFLOAT, VK::FORMAT_R32G32B32A32_SFLOAT,
-                         VK::FORMAT_R32G32_SFLOAT, VK::FORMAT_R32G32_SFLOAT, VK::FORMAT_R32G32_SFLOAT}
+                         VK::FORMAT_R32G32_SFLOAT, VK::FORMAT_R32G32_SFLOAT, VK::FORMAT_R32G32_SFLOAT,
+                         VK::FORMAT_R32G32B32A32_SFLOAT}
     PARAMETER_BINDING_3D = 9_u32
     PHYSICAL_MAPS_3D     = {"metallicRoughnessMap", "normalMap", "occlusionMap", "emissiveMap"}
     # Every texture binding the 3D programs declare, from the generated
@@ -118,6 +119,7 @@ module Garnet::Vulkan::Execution
       needed = {vertices, 1}.max * 16
       existing = @zero_vertices_3d
       return existing if existing && existing.size >= needed
+      wait_pending_submits if existing
       buffer = upload_buffer(Bytes.new(::Math.pw2ceil(needed)))
       existing.try &.close
       @zero_vertices_3d = buffer
@@ -171,7 +173,7 @@ module Garnet::Vulkan::Execution
           @edge_passes_3d[{format, phase, samples}] ||= make_3d_pass(format, phase, samples)
         end
       end
-      output = allocate_texture(target.width, target.height, false, target: true, hdr: target.format.hdr?)
+      output = allocate_texture(target.width, target.height, false, target: true, format: color_format_3d(format))
       depth = depth_3d(target.width, target.height)
       scene_depth_tex = scene_depth_3d(target.width, target.height)
       ao_texture = ssao ? ssao_texture_3d(target.width, target.height) : nil
@@ -200,36 +202,36 @@ module Garnet::Vulkan::Execution
       color = V::ClearColorValue.new(float32: [clear.red * clear.alpha, clear.green * clear.alpha, clear.blue * clear.alpha, clear.alpha])
       clears = [V::ClearValue.new(color: color), V::ClearValue.new(depth_stencil: V::ClearDepthStencilValue.new(depth: 1_f32))]
       area = V::Rect2D.new(extent: V::Extent2D.new(width: target.width.to_u32, height: target.height.to_u32))
-      command do |cmd|
-        clock = label && pass_clock_3d(cmd, phases, edges, ssao)
-        phases.each_with_index do |phase, index|
-          if phase == 2 && scene_depth
-            copy_depth_3d(cmd, depth, scene_depth_tex)
-          end
-          cmd.begin_render_pass(V::RenderPassBeginInfo.new(render_pass: passes[index], framebuffer: framebuffers[index], render_area: area,
-            clear_values: phase == 1 || phase == 3 ? clears[0, 1] : clears), VK::SUBPASS_CONTENTS_INLINE)
-          cmd.set_viewport(0_u32, [V::Viewport.new(width: target.width.to_f32, height: target.height.to_f32, max_depth: 1_f32)])
-          cmd.set_scissor(0_u32, [area])
-          if phase == 1
-            timed_3d(clock, "ssao") { yield cmd, descriptors, uniforms, 1 } if ssao
-            timed_3d(clock, "edges") { yield cmd, descriptors, uniforms, 4 } if edges
-          else
-            timed_3d(clock, phase == 3 ? "ssao" : label || "scene") { yield cmd, descriptors, uniforms, {phase, 0}.max }
-          end
-          cmd.end_render_pass
+      raw_retire = Array(V::Resource).new(framebuffers.size + 1)
+      framebuffers.each { |framebuffer| raw_retire << framebuffer.as(V::Resource) }
+      raw_retire << descriptors.as(V::Resource)
+      cmd = start_command
+      clock = label && pass_clock_3d(cmd, phases, edges, ssao)
+      phases.each_with_index do |phase, index|
+        if phase == 2 && scene_depth
+          copy_depth_3d(cmd, depth, scene_depth_tex)
         end
-        clock.try &.finish
+        cmd.begin_render_pass(V::RenderPassBeginInfo.new(render_pass: passes[index], framebuffer: framebuffers[index], render_area: area,
+          clear_values: phase == 1 || phase == 3 ? clears[0, 1] : clears), VK::SUBPASS_CONTENTS_INLINE)
+        cmd.set_viewport(0_u32, [V::Viewport.new(width: target.width.to_f32, height: target.height.to_f32, max_depth: 1_f32)])
+        cmd.set_scissor(0_u32, [area])
+        if phase == 1
+          timed_3d(clock, "ssao") { yield cmd, descriptors, uniforms, 1 } if ssao
+          timed_3d(clock, "edges") { yield cmd, descriptors, uniforms, 4 } if edges
+        else
+          timed_3d(clock, phase == 3 ? "ssao" : label || "scene") { yield cmd, descriptors, uniforms, {phase, 0}.max }
+        end
+        cmd.end_render_pass
       end
+      clock.try &.finish
+      complete(cmd, buffers: uniforms, raw: raw_retire)
       output
     rescue error
       framebuffers.try &.each(&.release)
-      framebuffers = nil
-      output.try &.close
-      raise error
-    ensure
-      framebuffers.try &.each(&.release)
       descriptors.try &.release
       uniforms.try &.each(&.close)
+      output.try &.close
+      raise error
     end
 
     private alias EdgeShaders = Graphics::Shaders::Edges3D
@@ -272,6 +274,7 @@ module Garnet::Vulkan::Execution
       key = {target.width, target.height, samples, target.format}
       color, depth = @msaa_color_3d, @msaa_depth_3d
       return {color, depth} if color && depth && @msaa_key_3d == key
+      wait_pending_submits if color || depth
       color.try &.close
       depth.try &.close
       @msaa_color_3d = @msaa_depth_3d = nil
@@ -481,6 +484,7 @@ module Garnet::Vulkan::Execution
     private def ssao_texture_3d(width : Int32, height : Int32) : Texture
       old = @ssao_3d
       return old if old && old.width == width && old.height == height
+      wait_pending_submits if old
       output = allocate_texture(width, height, false, target: true)
       old.try &.close
       @ssao_3d = output
@@ -493,12 +497,14 @@ module Garnet::Vulkan::Execution
     # *lightmap* is the material's baked lightmap, if any, sampled with
     # *lightmap_sampler*.
     def draw_3d(cmd : V::CommandBuffer, descriptors : V::DescriptorPool, uniforms : Array(Buffer),
-                batch : Graphics::DrawBatch3D, block : Bytes, parameters : Bytes?, streams : StaticArray(Buffer?, 9),
+                batch : Graphics::DrawBatch3D, block : Bytes, parameters : Bytes?, streams : StaticArray(Buffer?, 10),
                 indices : Buffer, texture : Texture, shadow : Texture, specular : Texture,
                 maps : Array(Tuple(Texture, Graphics::Sampler3D)), blank : Texture,
                 lightmap : Texture?, lightmap_sampler : Graphics::Sampler3D, format : Graphics::ColorFormat,
                 program : Graphics::Fragment3D?, flip_cull : Bool = false, samples : Int32 = 1,
-                debug : DebugMode3D = DebugMode3D::None) : Nil
+                debug : DebugMode3D = DebugMode3D::None,
+                *, probe_volume : Texture? = nil, cluster_data : Texture? = nil,
+                vertex : Graphics::Vertex3D? = nil) : Nil
       draw = batch.draw
       material = draw.material
       layout = @layout_3d.not_nil!
@@ -522,16 +528,27 @@ module Garnet::Vulkan::Execution
         writes << image_write_3d(set, bindings["lightmapImage"], sampler_3d(lightmap_sampler.for_levels(baked.levels)), baked.view)
         filled << bindings["lightmapImage"].to_u32
       end
+      if pv = probe_volume
+        writes << image_write_3d(set, bindings["probeVolumeImage"], nearest, pv.view)
+        filled << bindings["probeVolumeImage"].to_u32
+      end
+      if cd = cluster_data
+        writes << image_write_3d(set, bindings["clusterDataImage"], nearest, cd.view)
+        filled << bindings["clusterDataImage"].to_u32
+      end
       IMAGE_BINDINGS_3D.each do |binding|
         writes << image_write_3d(set, binding, sampler_3d(Graphics::Sampler3D.new), blank.view) unless filled.includes?(binding)
       end
       parameters.try { |values| writes << buffer_write_3d(set, PARAMETER_BINDING_3D, values, uniforms) }
       handle.update_descriptor_sets(writes, [] of V::CopyDescriptorSet)
       alpha_key = material.alpha.translucent? ? material.alpha : Graphics::Alpha3D::Opaque
-      program = nil unless debug.none?
-      key = {format, program, alpha_key, material.depth_write?, material.double_sided?, flip_cull, samples, debug}
+      unless debug.none?
+        program = nil
+        vertex = nil
+      end
+      key = {format, vertex, program, alpha_key, material.depth_write?, material.double_sided?, flip_cull, samples, debug}
       unless @pipelines_3d.has_key?(key)
-        setup_pipelines_3d(@passes_3d[{format, samples}] ||= make_3d_pass(format, samples: samples), format, program, flip_cull, samples, debug)
+        setup_pipelines_3d(@passes_3d[{format, samples}] ||= make_3d_pass(format, samples: samples), format, program, flip_cull, samples, debug, vertex: vertex)
       end
       cmd.bind_pipeline(VK::PIPELINE_BIND_POINT_GRAPHICS, @pipelines_3d[key])
       cmd.bind_descriptor_sets(VK::PIPELINE_BIND_POINT_GRAPHICS, layout, 0_u32, [set], [] of UInt32)
@@ -559,12 +576,12 @@ module Garnet::Vulkan::Execution
 
     # The Vulkan format of *format* color attachments, checking HDR support.
     private def color_format_3d(format : Graphics::ColorFormat)
-      native = format.hdr? ? VK::FORMAT_R16G16B16A16_SFLOAT : VK::FORMAT_R8G8B8A8_UNORM
+      native = Device.vk_color_format(format)
       if format.hdr?
         required = VK::FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK::FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
                    VK::FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK::FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
         features = physical.get_format_properties(native).optimal_tiling_features
-        raise ArgumentError.new("Vulkan device lacks blendable RGBA16F targets") unless features & required == required
+        raise ArgumentError.new("Vulkan device lacks blendable #{format} targets") unless features & required == required
       end
       native
     end
@@ -717,7 +734,7 @@ module Garnet::Vulkan::Execution
           descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_FRAGMENT_BIT)
       end
       bindings << V::DescriptorSetLayoutBinding.new(binding: PARAMETER_BINDING_3D, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-        descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_FRAGMENT_BIT)
+        descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_VERTEX_BIT | VK::SHADER_STAGE_FRAGMENT_BIT)
       @bindings_3d = handle.create_descriptor_set_layout(V::DescriptorSetLayoutCreateInfo.new(bindings: bindings))
       @layout_3d = handle.create_pipeline_layout(V::PipelineLayoutCreateInfo.new(set_layouts: [@bindings_3d.not_nil!]))
     rescue error
@@ -726,15 +743,20 @@ module Garnet::Vulkan::Execution
     end
 
     private def setup_pipelines_3d(pass, format : Graphics::ColorFormat, custom : Graphics::Fragment3D? = nil, flip_cull : Bool = false,
-                                   sample_count : Int32 = 1, debug : DebugMode3D = DebugMode3D::None)
-      vertex_entry = Graphics::Shaders::Mesh3D::MESH3D_VERTEX
-      vertex = shader_module(vertex_entry.spirv)
+                                   sample_count : Int32 = 1, debug : DebugMode3D = DebugMode3D::None,
+                                   *, vertex : Graphics::Vertex3D? = nil)
+      vert_mod, vert_name = if vertex
+                              {vertex.with_spirv { |spirv| shader_module(spirv) }, vertex.name}
+                            else
+                              vertex_entry = Graphics::Shaders::Mesh3D::MESH3D_VERTEX
+                              {shader_module(vertex_entry.spirv), vertex_entry.name}
+                            end
       fragment, entry = if custom
                           {custom.with_spirv { |spirv| shader_module(spirv) }, custom.name}
                         else
                           {shader_module(Graphics::Shaders::Mesh3D::MESH3D_FRAGMENT.spirv), Graphics::Shaders::Mesh3D::MESH3D_FRAGMENT.name}
                         end
-      stages = [V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_VERTEX_BIT, module: vertex, name: vertex_entry.name),
+      stages = [V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_VERTEX_BIT, module: vert_mod, name: vert_name),
                 V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_FRAGMENT_BIT, module: fragment, name: entry)]
       va = VERTEX_FORMATS_3D.map_with_index { |format, i| V::VertexInputAttributeDescription.new(location: i.to_u32, binding: i.to_u32, format: format) }.to_a
       vb = VERTEX_STRIDES_3D.map_with_index { |stride, i| V::VertexInputBindingDescription.new(binding: i.to_u32, stride: stride) }.to_a
@@ -745,7 +767,7 @@ module Garnet::Vulkan::Execution
       dynamic = V::PipelineDynamicStateCreateInfo.new(dynamic_states: [VK::DYNAMIC_STATE_VIEWPORT, VK::DYNAMIC_STATE_SCISSOR])
       builds = {} of PipelineKey3D => V::Pipeline
       front_face = flip_cull ? VK::FRONT_FACE_CLOCKWISE : VK::FRONT_FACE_COUNTER_CLOCKWISE
-      {Graphics::Alpha3D::Opaque, Graphics::Alpha3D::Blend, Graphics::Alpha3D::Additive}.each do |alpha_mode|
+      {Graphics::Alpha3D::Opaque, Graphics::Alpha3D::Blend, Graphics::Alpha3D::Additive, Graphics::Alpha3D::Multiply}.each do |alpha_mode|
         {false, true}.each do |depth_write|
           {false, true}.each do |double_sided|
             raster = V::PipelineRasterizationStateCreateInfo.new(polygon_mode: polygon_mode_3d(debug),
@@ -763,6 +785,11 @@ module Garnet::Vulkan::Execution
                                    src_color_blend_factor: VK::BLEND_FACTOR_ONE, src_alpha_blend_factor: VK::BLEND_FACTOR_ZERO,
                                    dst_color_blend_factor: VK::BLEND_FACTOR_ONE, dst_alpha_blend_factor: VK::BLEND_FACTOR_ONE,
                                    color_blend_op: VK::BLEND_OP_ADD, alpha_blend_op: VK::BLEND_OP_ADD, color_write_mask: 15_u32)
+                               elsif alpha_mode.multiply?
+                                 V::PipelineColorBlendAttachmentState.new(blend_enable: 1_u32,
+                                   src_color_blend_factor: VK::BLEND_FACTOR_DST_COLOR, src_alpha_blend_factor: VK::BLEND_FACTOR_ZERO,
+                                   dst_color_blend_factor: VK::BLEND_FACTOR_ZERO, dst_alpha_blend_factor: VK::BLEND_FACTOR_ONE,
+                                   color_blend_op: VK::BLEND_OP_ADD, alpha_blend_op: VK::BLEND_OP_ADD, color_write_mask: 15_u32)
                                else
                                  V::PipelineColorBlendAttachmentState.new(blend_enable: alpha_mode.blend? ? 1_u32 : 0_u32,
                                    src_color_blend_factor: VK::BLEND_FACTOR_ONE, src_alpha_blend_factor: VK::BLEND_FACTOR_ONE,
@@ -773,7 +800,7 @@ module Garnet::Vulkan::Execution
               viewport_state: viewport, rasterization_state: raster, multisample_state: samples, depth_stencil_state: depth,
               color_blend_state: V::PipelineColorBlendStateCreateInfo.new(attachments: [blend_attachment]), dynamic_state: dynamic,
               layout: @layout_3d.not_nil!, render_pass: pass)
-            builds[{format, custom, alpha_mode, depth_write, double_sided, flip_cull, sample_count, debug}] = handle.create_graphics_pipelines([pipeline]).first
+            builds[{format, vertex, custom, alpha_mode, depth_write, double_sided, flip_cull, sample_count, debug}] = handle.create_graphics_pipelines([pipeline]).first
           end
         end
       end
@@ -788,6 +815,7 @@ module Garnet::Vulkan::Execution
     private def depth_3d(width : Int32, height : Int32) : Texture
       old = @depth_3d
       return old if old && old.width == width && old.height == height
+      wait_pending_submits if old
       format = VK::FORMAT_D32_SFLOAT
       image = handle.create_image(V::ImageCreateInfo.new(image_type: VK::IMAGE_TYPE_2D, format: format,
         extent: V::Extent3D.new(width: width.to_u32, height: height.to_u32, depth: 1_u32), mip_levels: 1_u32, array_layers: 1_u32,
@@ -806,6 +834,7 @@ module Garnet::Vulkan::Execution
     private def scene_depth_3d(width : Int32, height : Int32) : Texture
       old = @scene_depth_3d
       return old if old && old.width == width && old.height == height
+      wait_pending_submits if old
       format = VK::FORMAT_D32_SFLOAT
       image = handle.create_image(V::ImageCreateInfo.new(image_type: VK::IMAGE_TYPE_2D, format: format,
         extent: V::Extent3D.new(width: width.to_u32, height: height.to_u32, depth: 1_u32), mip_levels: 1_u32, array_layers: 1_u32,

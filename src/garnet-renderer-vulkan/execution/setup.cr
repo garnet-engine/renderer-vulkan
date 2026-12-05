@@ -96,12 +96,12 @@ module Garnet::Vulkan::Execution
     end
 
     private def make_2d_pass(format : Graphics::ColorFormat) : V::RenderPass
-      native = format.hdr? ? VK::FORMAT_R16G16B16A16_SFLOAT : VK::FORMAT_R8G8B8A8_UNORM
+      native = Device.vk_color_format(format)
       if format.hdr?
         required = VK::FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK::FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
                    VK::FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK::FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
         features = physical.get_format_properties(native).optimal_tiling_features
-        raise ArgumentError.new("Vulkan device lacks blendable RGBA16F targets") unless features & required == required
+        raise ArgumentError.new("Vulkan device lacks blendable #{format} targets") unless features & required == required
       end
       attachment = V::AttachmentDescription.new(format: native, samples: VK::SAMPLE_COUNT_1_BIT,
         load_op: VK::ATTACHMENT_LOAD_OP_CLEAR, store_op: VK::ATTACHMENT_STORE_OP_STORE,
@@ -195,6 +195,7 @@ module Garnet::Vulkan::Execution
         V::DescriptorSetLayoutBinding.new(binding: 2_u32, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptor_count: 1_u32, stage_flags: both),
         V::DescriptorSetLayoutBinding.new(binding: 3_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_VERTEX_BIT),
         V::DescriptorSetLayoutBinding.new(binding: PARAMS_BINDING_2D, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_FRAGMENT_BIT),
+        V::DescriptorSetLayoutBinding.new(binding: AUX_BINDING_2D, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_FRAGMENT_BIT),
       ])
       @bindings = handle.create_descriptor_set_layout(bindings)
       layout = V::PipelineLayoutCreateInfo.new(set_layouts: [self.bindings])

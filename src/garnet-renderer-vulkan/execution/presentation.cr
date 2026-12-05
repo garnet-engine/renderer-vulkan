@@ -59,6 +59,7 @@ module Garnet::Vulkan::Execution
         queue.present_khr(V::PresentInfoKHR.new(wait_semaphores: [finished], swapchains: [swapchain], image_indices: [index]))
       ensure
         wait_queue_idle(queue)
+        settle_submits
       end
     rescue error : V::Error
       if error.code == VK::ERROR_OUT_OF_DATE_KHR || error.code == VK::SUBOPTIMAL_KHR
@@ -102,6 +103,7 @@ module Garnet::Vulkan::Execution
     end
 
     private def recreate_swapchain(width : UInt32, height : UInt32)
+      wait_pending_submits
       handle.wait_idle
       drop_swapchain
       surface = @surface.not_nil!

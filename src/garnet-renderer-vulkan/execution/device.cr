@@ -2,12 +2,37 @@ module Garnet::Vulkan::Execution
   class Device
     # Every 2D fragment stage's own parameter block shares this binding.
     PARAMS_BINDING_2D = Graphics::Draw2DUniforms::PARAMS_BINDING.to_u32
+    AUX_BINDING_2D    = Graphics::Shaders::Draw2D::BINDINGS["auxImage"].to_u32
+    MAX_IN_FLIGHT     = 3
+
+    def self.vk_color_format(format : Graphics::ColorFormat) : Int32
+      case format
+      in .rgba8?         then VK::FORMAT_R8G8B8A8_UNORM
+      in .rgba16_f?      then VK::FORMAT_R16G16B16A16_SFLOAT
+      in .r8?            then VK::FORMAT_R8_UNORM
+      in .rg8?           then VK::FORMAT_R8G8_UNORM
+      in .rg16_f?        then VK::FORMAT_R16G16_SFLOAT
+      in .r11_g11_b10_f? then VK::FORMAT_B10G11R11_UFLOAT_PACK32
+      end
+    end
+
+    private record PendingSubmit,
+      fence : V::Fence,
+      buffers : Array(Buffer),
+      raw : Array(V::Resource)
+
+    record StorageTexture, texture : Texture
+    alias ComputeResource = Bytes | Buffer | StorageTexture | Texture
 
     getter? closed = false
     @passes = {} of Graphics::ColorFormat => V::RenderPass
     # 2D pipelines by format, fragment stage and blend mode, built per
     # format and stage on first use.
     @pipelines = {} of Tuple(Graphics::ColorFormat, Graphics::Draw2DFragment, Graphics::DirectBlend) => V::Pipeline
+    @compute_pipelines = {} of Tuple(String, UInt64, Array(Tuple(Int32, Int32))) => Tuple(V::DescriptorSetLayout, V::PipelineLayout, V::Pipeline)
+    @pending_submits = Deque(PendingSubmit).new
+    @free_fences = [] of V::Fence
+    @staging_2d = [] of Buffer
     @family = 0_u32
     @properties = V::PhysicalDeviceProperties.new
     @memory = V::PhysicalDeviceMemoryProperties.new
@@ -75,12 +100,126 @@ module Garnet::Vulkan::Execution
       staging = allocate_buffer(bytes.size.to_u64, VK::BUFFER_USAGE_TRANSFER_SRC_BIT, host: true)
       copy_host(staging, bytes, write: true)
       output = allocate_buffer(bytes.size.to_u64, VK::BUFFER_USAGE_TRANSFER_DST_BIT | VK::BUFFER_USAGE_VERTEX_BUFFER_BIT | VK::BUFFER_USAGE_INDEX_BUFFER_BIT)
-      command do |cmd|
+      command(buffers: [staging]) do |cmd|
         cmd.copy_buffer(staging.handle, output.handle, [V::BufferCopy.new(size: bytes.size.to_u64)])
         barrier = V::MemoryBarrier.new(src_access_mask: VK::ACCESS_TRANSFER_WRITE_BIT, dst_access_mask: VK::ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK::ACCESS_INDEX_READ_BIT)
         cmd.pipeline_barrier(VK::PIPELINE_STAGE_TRANSFER_BIT, VK::PIPELINE_STAGE_VERTEX_INPUT_BIT, 0_u32, [barrier], [] of V::BufferMemoryBarrier, [] of V::ImageMemoryBarrier)
       end
       output
+    end
+
+    def make_storage_buffer(bytes : Bytes) : Buffer
+      check
+      alloc = {bytes.size, 4}.max
+      usage = VK::BUFFER_USAGE_STORAGE_BUFFER_BIT | VK::BUFFER_USAGE_TRANSFER_SRC_BIT | VK::BUFFER_USAGE_TRANSFER_DST_BIT
+      buf = allocate_buffer(alloc.to_u64, usage, host: true)
+      copy_host(buf, bytes, write: true) unless bytes.empty?
+      buf
+    end
+
+    def read_storage_buffer(buffer : Buffer, size : Int32) : Bytes
+      check_resource(buffer)
+      wait_pending_submits
+      return Bytes.empty if size <= 0
+      result = Bytes.new(size)
+      copy_host(buffer, result, write: false)
+      result
+    end
+
+    def make_storage_image(width : Int32, height : Int32, format : Graphics::ColorFormat) : StorageTexture
+      check
+      tex = allocate_texture(width, height, false, target: false, format: Device.vk_color_format(format), storage: true)
+      command do |cmd|
+        image_barrier(cmd, tex, VK::IMAGE_LAYOUT_UNDEFINED, VK::IMAGE_LAYOUT_GENERAL,
+          0_u32, VK::ACCESS_SHADER_READ_BIT | VK::ACCESS_SHADER_WRITE_BIT,
+          VK::PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK::PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+      end
+      StorageTexture.new(tex)
+    end
+
+    def dispatch_compute(shader : Graphics::ComputeShader, groups : Tuple(Int32, Int32, Int32),
+                         bindings : Array(Tuple(Int32, ComputeResource))) : Nil
+      check
+      raise Graphics::Error.new("Compute dispatch during an active render pass") if @active
+      signature = bindings.map do |(slot, res)|
+        dtype = case res
+                when Bytes          then VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                when Buffer         then VK::DESCRIPTOR_TYPE_STORAGE_BUFFER
+                when StorageTexture then VK::DESCRIPTOR_TYPE_STORAGE_IMAGE
+                else                     VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                end
+        {slot, dtype}
+      end
+      set_layout, pipe_layout, pipeline = compute_pipeline(shader, signature)
+      pool_counts = {} of Int32 => UInt32
+      signature.each { |(_, dtype)| pool_counts[dtype] = (pool_counts[dtype]? || 0_u32) + 1_u32 }
+      pool_sizes = pool_counts.map { |dtype, count| V::DescriptorPoolSize.new(type: dtype, descriptor_count: count) }
+      pool_sizes << V::DescriptorPoolSize.new(type: VK::DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptor_count: 1_u32) if pool_sizes.empty?
+      desc_pool = handle.create_descriptor_pool(V::DescriptorPoolCreateInfo.new(max_sets: 1_u32, pool_sizes: pool_sizes))
+      set = handle.allocate_descriptor_sets(V::DescriptorSetAllocateInfo.new(descriptor_pool: desc_pool, set_layouts: [set_layout])).first
+      temp_buffers = [] of Buffer
+      writes = bindings.map do |(slot, res)|
+        compute_descriptor_write(set, slot.to_u32, res, temp_buffers)
+      end
+      handle.update_descriptor_sets(writes, [] of V::CopyDescriptorSet) unless writes.empty?
+      command(buffers: temp_buffers, raw: [desc_pool.as(V::Resource)]) do |cmd|
+        cmd.bind_pipeline(VK::PIPELINE_BIND_POINT_COMPUTE, pipeline)
+        cmd.bind_descriptor_sets(VK::PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0_u32, [set], [] of UInt32)
+        cmd.dispatch(groups[0].to_u32, groups[1].to_u32, groups[2].to_u32)
+        barrier = V::MemoryBarrier.new(
+          src_access_mask: VK::ACCESS_SHADER_WRITE_BIT,
+          dst_access_mask: VK::ACCESS_SHADER_READ_BIT | VK::ACCESS_HOST_READ_BIT | VK::ACCESS_TRANSFER_READ_BIT
+        )
+        cmd.pipeline_barrier(
+          VK::PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+          VK::PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK::PIPELINE_STAGE_HOST_BIT | VK::PIPELINE_STAGE_TRANSFER_BIT,
+          0_u32, [barrier], [] of V::BufferMemoryBarrier, [] of V::ImageMemoryBarrier
+        )
+      end
+    end
+
+    private def compute_descriptor_write(set, slot : UInt32, res : ComputeResource, temp_buffers : Array(Buffer)) : V::WriteDescriptorSet
+      case res
+      when Bytes
+        buf = allocate_buffer({res.size, 4}.max.to_u64, VK::BUFFER_USAGE_UNIFORM_BUFFER_BIT, host: true)
+        copy_host(buf, res, write: true) unless res.empty?
+        temp_buffers << buf
+        V::WriteDescriptorSet.new(dst_set: set, dst_binding: slot, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+          buffer_info: [V::DescriptorBufferInfo.new(buffer: buf.handle, range: buf.size)])
+      when Buffer
+        check_resource(res)
+        V::WriteDescriptorSet.new(dst_set: set, dst_binding: slot, descriptor_type: VK::DESCRIPTOR_TYPE_STORAGE_BUFFER,
+          buffer_info: [V::DescriptorBufferInfo.new(buffer: res.handle, range: res.size)])
+      when StorageTexture
+        check_resource(res.texture)
+        info = V::DescriptorImageInfo.new(image_view: res.texture.view, image_layout: VK::IMAGE_LAYOUT_GENERAL)
+        V::WriteDescriptorSet.new(dst_set: set, dst_binding: slot, descriptor_type: VK::DESCRIPTOR_TYPE_STORAGE_IMAGE,
+          image_info: [info])
+      when Texture
+        check_resource(res)
+        info = V::DescriptorImageInfo.new(sampler: nearest, image_view: res.view, image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        V::WriteDescriptorSet.new(dst_set: set, dst_binding: slot, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+          image_info: [info])
+      else
+        raise Graphics::Error.new("Unsupported compute descriptor resource")
+      end
+    end
+
+    private def compute_pipeline(shader : Graphics::ComputeShader, signature : Array(Tuple(Int32, Int32))) : Tuple(V::DescriptorSetLayout, V::PipelineLayout, V::Pipeline)
+      key = {shader.name, shader.spirv.hash, signature}
+      @compute_pipelines[key] ||= begin
+        layout_bindings = signature.map do |(slot, dtype)|
+          V::DescriptorSetLayoutBinding.new(binding: slot.to_u32, descriptor_type: dtype,
+            descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_COMPUTE_BIT)
+        end
+        set_layout = handle.create_descriptor_set_layout(V::DescriptorSetLayoutCreateInfo.new(bindings: layout_bindings))
+        pipe_layout = handle.create_pipeline_layout(V::PipelineLayoutCreateInfo.new(set_layouts: [set_layout]))
+        mod = shader_module(shader.spirv)
+        stage = V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_COMPUTE_BIT, module: mod, name: shader.name)
+        info = V::ComputePipelineCreateInfo.new(stage: stage, layout: pipe_layout)
+        pipeline = handle.create_compute_pipelines([info]).first
+        {set_layout, pipe_layout, pipeline}
+      end
     end
 
     # Uploads level 0 and, with *levels* > 1, fills the rest of the chain.
@@ -90,7 +229,7 @@ module Garnet::Vulkan::Execution
       output = allocate_texture(width, height, srgb, target: false, levels: levels)
       begin
         staging = stage_levels(output, srgb, bytes)
-        command do |cmd|
+        command(buffers: [staging]) do |cmd|
           image_barrier(cmd, output, VK::IMAGE_LAYOUT_UNDEFINED, VK::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0_u32, VK::ACCESS_TRANSFER_WRITE_BIT, VK::PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK::PIPELINE_STAGE_TRANSFER_BIT)
           write_levels(cmd, output, srgb, staging)
         end
@@ -122,14 +261,13 @@ module Garnet::Vulkan::Execution
           copy
         end
         copy_host(staging, joined, write: true)
-        command do |cmd|
+        command(buffers: [staging]) do |cmd|
           image_barrier(cmd, output, VK::IMAGE_LAYOUT_UNDEFINED, VK::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0_u32, VK::ACCESS_TRANSFER_WRITE_BIT, VK::PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK::PIPELINE_STAGE_TRANSFER_BIT)
           cmd.copy_buffer_to_image(staging.handle, output.handle, VK::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, copies)
           image_barrier(cmd, output, VK::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK::ACCESS_TRANSFER_WRITE_BIT, VK::ACCESS_SHADER_READ_BIT, VK::PIPELINE_STAGE_TRANSFER_BIT,
             VK::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK::PIPELINE_STAGE_VERTEX_SHADER_BIT)
         end
-        staging.close
         output
       rescue error
         staging.try(&.close)
@@ -179,7 +317,7 @@ module Garnet::Vulkan::Execution
           raise ArgumentError.new("Mipmapped textures update their whole extent")
         end
         staging = stage_levels(texture, srgb, bytes)
-        command do |cmd|
+        command(buffers: [staging]) do |cmd|
           image_barrier(cmd, texture, VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             VK::ACCESS_SHADER_READ_BIT, VK::ACCESS_TRANSFER_WRITE_BIT, VK::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK::PIPELINE_STAGE_VERTEX_SHADER_BIT, VK::PIPELINE_STAGE_TRANSFER_BIT)
           write_levels(cmd, texture, srgb, staging)
@@ -189,7 +327,7 @@ module Garnet::Vulkan::Execution
       staging = allocate_buffer(bytes.size.to_u64, VK::BUFFER_USAGE_TRANSFER_SRC_BIT, host: true)
       copy_host(staging, bytes, write: true)
       shader = VK::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK::PIPELINE_STAGE_VERTEX_SHADER_BIT
-      command do |cmd|
+      command(buffers: [staging]) do |cmd|
         image_barrier(cmd, texture, VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
           VK::ACCESS_SHADER_READ_BIT, VK::ACCESS_TRANSFER_WRITE_BIT, shader, VK::PIPELINE_STAGE_TRANSFER_BIT)
         cmd.copy_buffer_to_image(staging.handle, texture.handle, VK::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, [image_copy(x, y, width, height)])
@@ -209,7 +347,7 @@ module Garnet::Vulkan::Execution
         raise ArgumentError.new("Render destination extent mismatch") unless destination.width == width && destination.height == height
       end
       render_pass = pass_2d(format)
-      output = destination || allocate_texture(width, height, false, target: true, hdr: format.hdr?)
+      output = destination || allocate_texture(width, height, false, target: true, format: Device.vk_color_format(format))
       framebuffer = handle.create_framebuffer(V::FramebufferCreateInfo.new(render_pass: render_pass, attachments: [output.view], width: width.to_u32, height: height.to_u32, layers: 1_u32))
       cmd = start_command
       @active, @active_output, @framebuffer, @active_format = cmd, output, framebuffer, format
@@ -231,14 +369,14 @@ module Garnet::Vulkan::Execution
     # *params* that stage's parameter block (`Graphics::Draw2DUniforms#params`;
     # empty for a stage without one, which leaves its binding unwritten).
     def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, uniforms : Bytes, sampler : Graphics::Sampler, mask : Texture? = nil, *, vertex_tint : Texture, blend = Graphics::DirectBlend::SourceOver,
-             fragment = Graphics::Draw2DFragment::Draw, params : Bytes = Bytes.empty)
+             fragment = Graphics::Draw2DFragment::Draw, params : Bytes = Bytes.empty, aux : Texture? = nil)
       check
       cmd = @active || raise Graphics::Error.new("No active render pass")
       raise ArgumentError.new("Expected a #{Graphics::Shaders::Draw2D::Draw2D::SIZE}-byte Draw2D block") unless uniforms.size == Graphics::Shaders::Draw2D::Draw2D::SIZE
       [positions, uvs, indices, texture].each { |resource| check_resource(resource) }
       raise ArgumentError.new("Cannot sample the active render target") if @active_output.try(&.same?(texture))
       if @descriptors.empty? || @descriptor_used == 256
-        size = V::DescriptorPoolSize.new(type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 768_u32)
+        size = V::DescriptorPoolSize.new(type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 1024_u32)
         @descriptors << handle.create_descriptor_pool(V::DescriptorPoolCreateInfo.new(max_sets: 256_u32, pool_sizes: [size, V::DescriptorPoolSize.new(type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptor_count: 512_u32)]))
         @descriptor_used = 0
       end
@@ -247,17 +385,22 @@ module Garnet::Vulkan::Execution
       image = V::DescriptorImageInfo.new(sampler: sampler_2d(sampler), image_view: texture.view, image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
       write = V::WriteDescriptorSet.new(dst_set: set, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [image])
       check_resource(mask) if mask
+      check_resource(aux) if aux
       coverage = V::DescriptorImageInfo.new(sampler: self.linear, image_view: (mask || texture).view, image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
       mask_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: 1_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [coverage])
       buffer = allocate_buffer(uniforms.size.to_u64, VK::BUFFER_USAGE_UNIFORM_BUFFER_BIT, host: true)
+      @staging_2d << buffer
       copy_host(buffer, uniforms, write: true)
       block_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: 2_u32, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER,
         buffer_info: [V::DescriptorBufferInfo.new(buffer: buffer.handle, range: uniforms.size.to_u64)])
       tint_info = V::DescriptorImageInfo.new(sampler: nearest, image_view: vertex_tint.view, image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
       tint_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: 3_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [tint_info])
-      writes = [write, mask_write, block_write, tint_write]
+      aux_info = V::DescriptorImageInfo.new(sampler: nearest, image_view: (aux || texture).view, image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+      aux_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: AUX_BINDING_2D, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [aux_info])
+      writes = [write, mask_write, block_write, tint_write, aux_write]
       unless params.empty?
         params_buffer = allocate_buffer(params.size.to_u64, VK::BUFFER_USAGE_UNIFORM_BUFFER_BIT, host: true)
+        @staging_2d << params_buffer
         copy_host(params_buffer, params, write: true)
         writes << V::WriteDescriptorSet.new(dst_set: set, dst_binding: PARAMS_BINDING_2D, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER,
           buffer_info: [V::DescriptorBufferInfo.new(buffer: params_buffer.handle, range: params.size.to_u64)])
@@ -276,7 +419,16 @@ module Garnet::Vulkan::Execution
       cmd = @active || raise Graphics::Error.new("No active render pass")
       cmd.end_render_pass
       finish_timed_2d(cmd)
-      complete(cmd)
+      raw = [] of V::Resource
+      if fb = @framebuffer
+        raw << fb.as(V::Resource)
+      end
+      @descriptors.each { |pool| raw << pool.as(V::Resource) }
+      buffers = @staging_2d.dup
+      @staging_2d.clear
+      @descriptors.clear
+      @framebuffer = nil
+      complete(cmd, buffers: buffers, raw: raw)
     ensure
       abort_render
     end
@@ -286,6 +438,8 @@ module Garnet::Vulkan::Execution
       @active = nil
       @framebuffer = nil
       @descriptors.clear
+      @staging_2d.each(&.close)
+      @staging_2d.clear
       @descriptor_used = 0
       @active_output = nil
       @timed_2d = nil
@@ -313,32 +467,39 @@ module Garnet::Vulkan::Execution
       raise Graphics::Error.new("Readback during a render pass") if @active
       bytes = Bytes.new(texture.width * texture.height * 4)
       staging = allocate_buffer(bytes.size.to_u64, VK::BUFFER_USAGE_TRANSFER_DST_BIT, host: true)
-      command do |cmd|
+      command(wait: true) do |cmd|
         image_barrier(cmd, texture, VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK::IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK::ACCESS_SHADER_READ_BIT, VK::ACCESS_TRANSFER_READ_BIT, VK::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK::PIPELINE_STAGE_VERTEX_SHADER_BIT, VK::PIPELINE_STAGE_TRANSFER_BIT)
         cmd.copy_image_to_buffer(texture.handle, VK::IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging.handle, [image_copy(texture)])
         image_barrier(cmd, texture, VK::IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK::ACCESS_TRANSFER_READ_BIT, VK::ACCESS_SHADER_READ_BIT, VK::PIPELINE_STAGE_TRANSFER_BIT, VK::PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK::PIPELINE_STAGE_VERTEX_SHADER_BIT)
       end
       copy_host(staging, bytes, write: false)
+      staging.close
       bytes
     end
 
     def collect
       check
+      settle_submits
       queue.poll
-      # Destroy wrappers whose finalizers deferred to this owner thread.
-      ::Vulkan.run_deferred_releases
+      # Destroy wrappers whose finalizers deferred to this owner thread only
+      # once no submitted command buffer can still reference them.
+      ::Vulkan.run_deferred_releases if @pending_submits.empty?
     end
 
     def close
       return if closed?
       check
+      wait_pending_submits if @handle
       @handle.try(&.wait_idle)
+      @free_fences.each(&.release)
+      @free_fences.clear
       abort_render
       close_surface
       close_3d
       stop_timing
       # Drop ownership; native wrappers order destruction through parent references.
       @pipelines.clear
+      @compute_pipelines.clear
       @passes.clear
       @layout = nil
       @bindings = nil
@@ -390,14 +551,15 @@ module Garnet::Vulkan::Execution
       Buffer.new(self, buffer, memory, size)
     end
 
-    private def allocate_texture(width : Int32, height : Int32, srgb : Bool, target : Bool, *, hdr = false, levels = 1, format : Int32? = nil) : Texture
+    private def allocate_texture(width : Int32, height : Int32, srgb : Bool, target : Bool, *, hdr = false, levels = 1, format : Int32? = nil, storage = false) : Texture
       maximum = ::Math.min(16384_u32, @properties.limits.max_image_dimension2_d)
       raise ArgumentError.new("Texture extent exceeds Vulkan device/profile limit") if width <= 0 || height <= 0 || width.to_u32 > maximum || height.to_u32 > maximum
       precomputed = !format.nil?
       format ||= hdr ? VK::FORMAT_R16G16B16A16_SFLOAT : srgb ? VK::FORMAT_R8G8B8A8_SRGB : VK::FORMAT_R8G8B8A8_UNORM
       usage = VK::IMAGE_USAGE_SAMPLED_BIT | VK::IMAGE_USAGE_TRANSFER_DST_BIT
-      usage |= VK::IMAGE_USAGE_TRANSFER_SRC_BIT unless precomputed
+      usage |= VK::IMAGE_USAGE_TRANSFER_SRC_BIT unless precomputed && !target
       usage |= VK::IMAGE_USAGE_COLOR_ATTACHMENT_BIT if target
+      usage |= VK::IMAGE_USAGE_STORAGE_BIT if storage
       image = handle.create_image(V::ImageCreateInfo.new(image_type: VK::IMAGE_TYPE_2D, format: format,
         extent: V::Extent3D.new(width: width.to_u32, height: height.to_u32, depth: 1_u32), mip_levels: levels.to_u32, array_layers: 1_u32,
         samples: VK::SAMPLE_COUNT_1_BIT, tiling: VK::IMAGE_TILING_OPTIMAL, usage: usage, sharing_mode: VK::SHARING_MODE_EXCLUSIVE, initial_layout: VK::IMAGE_LAYOUT_UNDEFINED))
@@ -513,16 +675,74 @@ module Garnet::Vulkan::Execution
       cmd
     end
 
-    private def command(&)
+    private def command(*, wait : Bool = false, buffers : Array(Buffer) = [] of Buffer, raw : Array(V::Resource) = [] of V::Resource, &)
       cmd = start_command
       yield cmd
-      complete(cmd)
+      complete(cmd, wait: wait, buffers: buffers, raw: raw)
     end
 
-    private def complete(cmd : V::CommandBuffer)
+    private def complete(cmd : V::CommandBuffer, *, wait : Bool = false,
+                         buffers : Array(Buffer) = [] of Buffer, raw : Array(V::Resource) = [] of V::Resource) : Nil
       cmd.end_recording
-      queue.submit([V::SubmitInfo.new(command_buffers: [cmd])])
-      queue.wait_idle
+      fence = acquire_fence
+      queue.submit([V::SubmitInfo.new(command_buffers: [cmd])], fence)
+      @pending_submits << PendingSubmit.new(fence, buffers, raw)
+      if wait
+        wait_pending_submits
+      else
+        while @pending_submits.size > MAX_IN_FLIGHT
+          finish_submit(@pending_submits.shift, wait: true)
+        end
+        settle_submits
+      end
+    end
+
+    private def acquire_fence : V::Fence
+      if fence = @free_fences.pop?
+        handle.reset_fences([fence])
+        return fence
+      end
+      handle.create_fence(V::FenceCreateInfo.new)
+    end
+
+    private def settle_submits : Nil
+      while submit = @pending_submits.first?
+        break unless handle.get_fence_status(submit.fence) == VK::SUCCESS
+        @pending_submits.shift
+        release_submit(submit)
+      end
+      queue.poll
+    end
+
+    private def wait_pending_submits : Nil
+      while submit = @pending_submits.shift?
+        finish_submit(submit, wait: true)
+      end
+      queue.poll
+    end
+
+    private def finish_submit(submit : PendingSubmit, *, wait : Bool) : Nil
+      if wait
+        handle.wait_for_fences([submit.fence], VK::TRUE, UInt64::MAX)
+      end
+      release_submit(submit)
+    end
+
+    # :nodoc:
+    # Retires native Vulkan resources after the newest in-flight submit
+    # completes, or releases them immediately when the queue is idle.
+    def retire(*resources : V::Resource) : Nil
+      if submit = @pending_submits.last?
+        resources.each { |res| submit.raw << res }
+      else
+        resources.each(&.release)
+      end
+    end
+
+    private def release_submit(submit : PendingSubmit) : Nil
+      submit.buffers.each(&.release_now)
+      submit.raw.each(&.release)
+      @free_fences << submit.fence
     end
 
     private def image_barrier(cmd, texture, old, next_layout, src, dst, src_stage, dst_stage)
