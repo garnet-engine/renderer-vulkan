@@ -205,7 +205,6 @@ module Garnet::Vulkan::Execution
       raw_retire = Array(V::Resource).new(framebuffers.size + 1)
       framebuffers.each { |framebuffer| raw_retire << framebuffer.as(V::Resource) }
       raw_retire << descriptors.as(V::Resource)
-      submitted = false
       cmd = start_command
       clock = label && pass_clock_3d(cmd, phases, edges, ssao)
       phases.each_with_index do |phase, index|
@@ -226,14 +225,11 @@ module Garnet::Vulkan::Execution
       end
       clock.try &.finish
       complete(cmd, buffers: uniforms, raw: raw_retire)
-      submitted = true
       output
     rescue error
-      unless submitted
-        framebuffers.try &.each(&.release)
-        descriptors.try &.release
-        uniforms.try &.each(&.close)
-      end
+      framebuffers.try &.each(&.release)
+      descriptors.try &.release
+      uniforms.try &.each(&.close)
       output.try &.close
       raise error
     end
