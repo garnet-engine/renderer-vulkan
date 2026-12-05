@@ -504,7 +504,7 @@ module Garnet::Vulkan::Execution
                 program : Graphics::Fragment3D?, flip_cull : Bool = false, samples : Int32 = 1,
                 debug : DebugMode3D = DebugMode3D::None,
                 *, probe_volume : Texture? = nil, cluster_data : Texture? = nil,
-                vertex : Graphics::Vertex3D? = nil) : Nil
+                vertex : Graphics::Vertex3D? = nil, morph_targets : Texture? = nil) : Nil
       draw = batch.draw
       material = draw.material
       layout = @layout_3d.not_nil!
@@ -535,6 +535,10 @@ module Garnet::Vulkan::Execution
       if cd = cluster_data
         writes << image_write_3d(set, bindings["clusterDataImage"], nearest, cd.view)
         filled << bindings["clusterDataImage"].to_u32
+      end
+      if mt = morph_targets
+        writes << image_write_3d(set, bindings["morphTargetsImage"], nearest, mt.view)
+        filled << bindings["morphTargetsImage"].to_u32
       end
       IMAGE_BINDINGS_3D.each do |binding|
         writes << image_write_3d(set, binding, sampler_3d(Graphics::Sampler3D.new), blank.view) unless filled.includes?(binding)
@@ -731,7 +735,7 @@ module Garnet::Vulkan::Execution
       IMAGE_BINDINGS_3D.each do |binding|
         next if binding <= 1
         bindings << V::DescriptorSetLayoutBinding.new(binding: binding, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-          descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_FRAGMENT_BIT)
+          descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_VERTEX_BIT | VK::SHADER_STAGE_FRAGMENT_BIT)
       end
       bindings << V::DescriptorSetLayoutBinding.new(binding: PARAMETER_BINDING_3D, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER,
         descriptor_count: 1_u32, stage_flags: VK::SHADER_STAGE_VERTEX_BIT | VK::SHADER_STAGE_FRAGMENT_BIT)
