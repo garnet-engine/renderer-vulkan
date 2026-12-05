@@ -76,9 +76,66 @@ module Garnet::Vulkan
     @textures = {} of UInt64 => TextureEntry
     @floats = {} of UInt64 => CacheEntry(Graphics::Stream(Float32))
     @indices = {} of UInt64 => CacheEntry(Graphics::Stream(UInt32))
+    @storage_buffers = {} of UInt64 => Tuple(WeakRef(Graphics::StorageBuffer), Execution::Buffer)
+    @storage_images = {} of UInt64 => Tuple(WeakRef(Graphics::StorageImage), Execution::Device::StorageTexture)
     DEFAULT_TINT = Graphics::VertexTint.new([0xffffffff_u32])
     @closed = false
     @owner = Thread.current
+
+    def features : Graphics::RendererFeatures
+      Graphics::RendererFeatures.modern
+    end
+
+    def dispatch_compute(pass : Graphics::ComputePass) : Nil
+      check
+      bound = Array(Tuple(Int32, Execution::Device::ComputeResource)).new(pass.bindings.size)
+      pass.bindings.each do |entry|
+        resource : Execution::Device::ComputeResource = case value = entry.resource
+        when Bytes                   then value
+        when Graphics::StorageBuffer then prepare_storage_buffer(value)
+        when Graphics::StorageImage  then prepare_storage_image(value)
+        when Graphics::Texture       then prepare(value).handle
+        else                              raise ArgumentError.new("Unsupported compute resource #{value.class}")
+        end
+        bound << {entry.binding, resource}
+      end
+      @device.dispatch_compute(pass.shader, {pass.groups_x, pass.groups_y, pass.groups_z}, bound)
+    end
+
+    def readback_storage(buffer : Graphics::StorageBuffer) : Bytes
+      check
+      key = Graphics.cache_key(buffer)
+      if entry = @storage_buffers[key]?
+        if entry[0].value.try(&.same?(buffer))
+          return @device.read_storage_buffer(entry[1], buffer.byte_size)
+        end
+      end
+      buffer.bytes.dup
+    end
+
+    private def prepare_storage_buffer(buffer : Graphics::StorageBuffer) : Execution::Buffer
+      key = Graphics.cache_key(buffer)
+      if entry = @storage_buffers[key]?
+        return entry[1] if entry[0].value.try(&.same?(buffer))
+        entry[1].close
+        @storage_buffers.delete(key)
+      end
+      handle = @device.make_storage_buffer(buffer.bytes)
+      @storage_buffers[key] = {WeakRef.new(buffer), handle}
+      handle
+    end
+
+    private def prepare_storage_image(image : Graphics::StorageImage) : Execution::Device::StorageTexture
+      key = Graphics.cache_key(image)
+      if entry = @storage_images[key]?
+        return entry[1] if entry[0].value.try(&.same?(image))
+        entry[1].texture.close
+        @storage_images.delete(key)
+      end
+      handle = @device.make_storage_image(image.width, image.height, image.format)
+      @storage_images[key] = {WeakRef.new(image), handle}
+      handle
+    end
 
     def initialize
       @device = Execution::Device.new
@@ -183,19 +240,22 @@ module Garnet::Vulkan
       # native wrappers until encoding completes, even for temporary draw input.
       prepared = draws.map do |draw|
         {draw, upload(draw.mesh.positions, @floats), upload(draw.mesh.uvs, @floats),
-         upload(draw.mesh.indices, @indices), prepare(draw.material.region.texture), draw.material.secondary_texture.try { |texture| prepare(texture) }, prepare((draw.mesh.vertex_tint || DEFAULT_TINT).texture)}
+         upload(draw.mesh.indices, @indices), prepare(draw.material.region.texture),
+         draw.material.secondary_texture.try { |texture| prepare(texture) },
+         prepare((draw.mesh.vertex_tint || DEFAULT_TINT).texture),
+         draw.material.aux_texture.try { |texture| prepare(texture) }}
       end
       handle = nil.as(Execution::Texture?)
       begin
         handle = @device.begin_render(target.width, target.height, destination.try { |value| prepare(value).handle }, format: target.format,
           label: timing_label("2d"))
         prepared.each do |entry|
-          draw, positions, uvs, indices, native, mask_native, vertex_tint = entry
+          draw, positions, uvs, indices, native, mask_native, vertex_tint, aux_native = entry
           material = draw.material
           uniforms = @uniforms_2d.draw(draw, native.info, mask_native.try(&.info), vertex_tint: !draw.mesh.vertex_tint.nil?)
           @device.draw(positions, uvs, indices, draw.mesh.index_count.to_u32,
             native.handle, uniforms, sampler_2d(material, native), mask_native.try(&.handle), vertex_tint: vertex_tint.handle, blend: draw.blend,
-            fragment: Graphics::Draw2DFragment.for(material), params: @uniforms_2d.params)
+            fragment: Graphics::Draw2DFragment.for(material), params: @uniforms_2d.params, aux: aux_native.try(&.handle))
         end
         @device.end_render
         if destination
@@ -231,6 +291,16 @@ module Garnet::Vulkan
       @device.collect
       collect_streams(@floats, 1_u8)
       collect_streams(@indices, 2_u8)
+      @storage_buffers.reject! do |_, entry|
+        dead = entry[0].value.nil?
+        entry[1].close if dead
+        dead
+      end
+      @storage_images.reject! do |_, entry|
+        dead = entry[0].value.nil?
+        entry[1].texture.close if dead
+        dead
+      end
       trim_resident_storage
     end
 
@@ -238,6 +308,10 @@ module Garnet::Vulkan
       check
       clear_transient_targets
       @textures.clear
+      @storage_buffers.each_value(&.[1].close)
+      @storage_buffers.clear
+      @storage_images.each_value { |entry| entry[1].texture.close }
+      @storage_images.clear
       @device.collect
       delete_streams(@floats)
       delete_streams(@indices)
@@ -285,9 +359,11 @@ module Garnet::Vulkan
     private def timing_label_3d(frame : Graphics::Frame3D) : String?
       return unless @gpu_timings.try(&.enabled?)
       case frame.output
-      in .depth? then "shadow"
-      in .mask?  then "outline"
-      in .color? then frame.clip_plane ? "reflection" : "scene"
+      in .depth?            then "shadow"
+      in .mask?             then "outline"
+      in .velocity?         then "velocity"
+      in .normal_roughness? then "normal_roughness"
+      in .color?            then frame.clip_plane ? "reflection" : "scene"
       end
     end
 

@@ -24,9 +24,16 @@ module Garnet::Vulkan::Execution
 
     def close
       return if @released
+      @released = true
+      device.retire(@handle, @memory)
+    end
+
+    # :nodoc:
+    def release_now : Nil
+      return if @released
+      @released = true
       @handle.release
       @memory.release
-      @released = true
     end
   end
 
@@ -45,10 +52,8 @@ module Garnet::Vulkan::Execution
 
     def close
       return if @released
-      @view.release
-      @handle.release
-      @memory.release
       @released = true
+      device.retire(@view, @handle, @memory)
     end
   end
 end

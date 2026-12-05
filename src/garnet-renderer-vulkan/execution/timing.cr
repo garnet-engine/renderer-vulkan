@@ -8,7 +8,7 @@ module Garnet::Vulkan::Execution
   # closed frame whose results are back, without waiting: a frame still
   # pending when its slot comes round again is dropped.
   class GpuTimer
-    FRAMES  =   3
+    FRAMES  =   5
     QUERIES = 256
 
     # :nodoc:
@@ -145,9 +145,9 @@ module Garnet::Vulkan::Execution
       @timer.try &.end_frame { |passes| yield passes }
     end
 
-    # Stops timing and frees the query pool. The queue is idle between
-    # submissions, so no pending query is in use.
+    # Stops timing and frees the query pool after waiting for pending submits.
     def stop_timing : Nil
+      wait_pending_submits if @handle
       @timer.try &.close
       @timer = nil
     end
