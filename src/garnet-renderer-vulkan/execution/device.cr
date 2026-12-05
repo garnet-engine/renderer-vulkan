@@ -28,7 +28,7 @@ module Garnet::Vulkan::Execution
     @passes = {} of Graphics::ColorFormat => V::RenderPass
     # 2D pipelines by format, fragment stage and blend mode, built per
     # format and stage on first use.
-    @pipelines = {} of Tuple(Graphics::ColorFormat, Graphics::Draw2DFragment, Graphics::DirectBlend) => V::Pipeline
+    @pipelines = {} of Tuple(Graphics::ColorFormat, Graphics::Draw2DStage, Graphics::DirectBlend) => V::Pipeline
     @compute_pipelines = {} of Tuple(String, UInt64, Array(Tuple(Int32, Int32))) => Tuple(V::DescriptorSetLayout, V::PipelineLayout, V::Pipeline)
     @pending_submits = Deque(PendingSubmit).new
     @free_fences = [] of V::Fence
@@ -369,7 +369,7 @@ module Garnet::Vulkan::Execution
     # *params* that stage's parameter block (`Graphics::Draw2DUniforms#params`;
     # empty for a stage without one, which leaves its binding unwritten).
     def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, uniforms : Bytes, sampler : Graphics::Sampler, mask : Texture? = nil, *, vertex_tint : Texture, blend = Graphics::DirectBlend::SourceOver,
-             fragment = Graphics::Draw2DFragment::Draw, params : Bytes = Bytes.empty, aux : Texture? = nil)
+             fragment : Graphics::Draw2DStage = Graphics::Draw2DFragment::Draw, params : Bytes = Bytes.empty, aux : Texture? = nil)
       check
       cmd = @active || raise Graphics::Error.new("No active render pass")
       raise ArgumentError.new("Expected a #{Graphics::Shaders::Draw2D::Draw2D::SIZE}-byte Draw2D block") unless uniforms.size == Graphics::Shaders::Draw2D::Draw2D::SIZE

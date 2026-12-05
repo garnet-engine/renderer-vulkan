@@ -255,7 +255,7 @@ module Garnet::Vulkan
           uniforms = @uniforms_2d.draw(draw, native.info, mask_native.try(&.info), vertex_tint: !draw.mesh.vertex_tint.nil?)
           @device.draw(positions, uvs, indices, draw.mesh.index_count.to_u32,
             native.handle, uniforms, sampler_2d(material, native), mask_native.try(&.handle), vertex_tint: vertex_tint.handle, blend: draw.blend,
-            fragment: Graphics::Draw2DFragment.for(material), params: @uniforms_2d.params, aux: aux_native.try(&.handle))
+            fragment: Graphics::Draw2DFragment.stage_for(material), params: @uniforms_2d.params, aux: aux_native.try(&.handle))
         end
         @device.end_render
         if destination

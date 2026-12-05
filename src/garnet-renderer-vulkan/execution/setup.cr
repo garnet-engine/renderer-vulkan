@@ -126,7 +126,7 @@ module Garnet::Vulkan::Execution
       @passes[format] ||= make_2d_pass(format)
     end
 
-    private def pipeline_2d(format : Graphics::ColorFormat, fragment : Graphics::Draw2DFragment, mode : Graphics::DirectBlend) : V::Pipeline
+    private def pipeline_2d(format : Graphics::ColorFormat, fragment : Graphics::Draw2DStage, mode : Graphics::DirectBlend) : V::Pipeline
       @pipelines[{format, fragment, mode}]? || begin
         setup_2d_pipelines(format, fragment)
         @pipelines[{format, fragment, mode}]
@@ -135,10 +135,10 @@ module Garnet::Vulkan::Execution
 
     # Builds the pipelines of 2D stage *fragment* for *format*, one per
     # blend mode, all paired with `DRAW2D_VERTEX` over the one layout.
-    private def setup_2d_pipelines(format : Graphics::ColorFormat, fragment_stage : Graphics::Draw2DFragment) : Nil
+    private def setup_2d_pipelines(format : Graphics::ColorFormat, fragment_stage : Graphics::Draw2DStage) : Nil
       render_pass = pass_2d(format)
       vertex_entry = Graphics::Shaders::Draw2D::DRAW2D_VERTEX
-      fragment_entry = fragment_stage.shader
+      fragment_entry = fragment_stage.is_a?(Graphics::Fragment2D) ? fragment_stage : fragment_stage.shader
       vertex = shader_module(vertex_entry.spirv)
       fragment = shader_module(fragment_entry.spirv)
       stages = [
