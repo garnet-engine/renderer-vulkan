@@ -400,7 +400,23 @@ module Garnet::Vulkan::Execution
       check_resource(uvs)
       check_resource(indices)
       check_resource(texture)
+      check_resource(mask) if mask
+      check_resource(aux) if aux
       raise ArgumentError.new("Cannot sample the active render target") if @active_output.try(&.same?(texture))
+      set = allocate_2d_descriptor_set
+      writes = build_2d_descriptor_writes(set, texture, sampler, mask, vertex_tint, aux, uniforms, params, default_params)
+      pipeline_key = {fragment, blend}
+      unless pipeline_key == @bound_pipeline_2d
+        cmd.bind_pipeline(VK::PIPELINE_BIND_POINT_GRAPHICS, pipeline_2d(@active_format, fragment, blend))
+        @bound_pipeline_2d = pipeline_key
+      end
+      handle.update_descriptor_sets(writes, [] of V::CopyDescriptorSet)
+      cmd.bind_descriptor_sets(VK::PIPELINE_BIND_POINT_GRAPHICS, layout, 0_u32, [set], [] of UInt32)
+      bind_2d_geometry(cmd, positions, uvs, indices)
+      cmd.draw_indexed(count, 1_u32, 0_u32, 0, 0_u32)
+    end
+
+    private def allocate_2d_descriptor_set : V::DescriptorSet
       if @descriptors.empty? || @descriptor_used == 256
         size = V::DescriptorPoolSize.new(type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 1024_u32)
         @descriptors << handle.create_descriptor_pool(V::DescriptorPoolCreateInfo.new(max_sets: 256_u32, pool_sizes: [size, V::DescriptorPoolSize.new(type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptor_count: 512_u32)]))
@@ -408,10 +424,14 @@ module Garnet::Vulkan::Execution
       end
       set = handle.allocate_descriptor_sets(V::DescriptorSetAllocateInfo.new(descriptor_pool: @descriptors.last, set_layouts: [bindings])).first
       @descriptor_used += 1
+      set
+    end
+
+    private def build_2d_descriptor_writes(set : V::DescriptorSet, texture : Texture, sampler : Graphics::Sampler,
+                                           mask : Texture?, vertex_tint : Texture, aux : Texture?, uniforms : Bytes,
+                                           params : Bytes, default_params : Bool) : Array(V::WriteDescriptorSet)
       image = V::DescriptorImageInfo.new(sampler: sampler_2d(sampler), image_view: texture.view, image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
       write = V::WriteDescriptorSet.new(dst_set: set, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [image])
-      check_resource(mask) if mask
-      check_resource(aux) if aux
       coverage = V::DescriptorImageInfo.new(sampler: self.linear, image_view: (mask || texture).view, image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
       mask_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: 1_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [coverage])
       draw_buf, draw_offset = stage_uniform_2d(uniforms)
@@ -423,23 +443,11 @@ module Garnet::Vulkan::Execution
       aux_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: AUX_BINDING_2D, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [aux_info])
       writes = [write, mask_write, block_write, tint_write, aux_write]
       unless params.empty?
-        params_buf, params_offset = if default_params
-                                      {default_paint_buffer_2d.handle, 0_u64}
-                                    else
-                                      stage_uniform_2d(params)
-                                    end
+        params_buf, params_offset = default_params ? {default_paint_buffer_2d.handle, 0_u64} : stage_uniform_2d(params)
         writes << V::WriteDescriptorSet.new(dst_set: set, dst_binding: PARAMS_BINDING_2D, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER,
           buffer_info: [V::DescriptorBufferInfo.new(buffer: params_buf, offset: params_offset, range: params.size.to_u64)])
       end
-      pipeline_key = {fragment, blend}
-      unless pipeline_key == @bound_pipeline_2d
-        cmd.bind_pipeline(VK::PIPELINE_BIND_POINT_GRAPHICS, pipeline_2d(@active_format, fragment, blend))
-        @bound_pipeline_2d = pipeline_key
-      end
-      handle.update_descriptor_sets(writes, [] of V::CopyDescriptorSet)
-      cmd.bind_descriptor_sets(VK::PIPELINE_BIND_POINT_GRAPHICS, layout, 0_u32, [set], [] of UInt32)
-      bind_2d_geometry(cmd, positions, uvs, indices)
-      cmd.draw_indexed(count, 1_u32, 0_u32, 0, 0_u32)
+      writes
     end
 
     private def bind_2d_geometry(cmd : V::CommandBuffer, positions : Buffer, uvs : Buffer, indices : Buffer) : Nil
