@@ -33,6 +33,15 @@ module Garnet::Vulkan::Execution
     @pending_submits = Deque(PendingSubmit).new
     @free_fences = [] of V::Fence
     @staging_2d = [] of Buffer
+    private UNIFORM_SLAB_SIZE = 256_u64 * 1024
+    @uniform_slab_2d : Buffer?
+    @uniform_slab_map_2d : V::MappedMemory?
+    @uniform_slab_pos_2d = 0_u64
+    @default_paint_2d : Buffer?
+    @bound_pipeline_2d : Tuple(Graphics::Draw2DStage, Graphics::DirectBlend)? = nil
+    @bound_positions_2d : Buffer? = nil
+    @bound_uvs_2d : Buffer? = nil
+    @bound_indices_2d : Buffer? = nil
     @family = 0_u32
     @properties = V::PhysicalDeviceProperties.new
     @memory = V::PhysicalDeviceMemoryProperties.new
@@ -357,10 +366,24 @@ module Garnet::Vulkan::Execution
       cmd.bind_pipeline(VK::PIPELINE_BIND_POINT_GRAPHICS, pipeline_2d(format, Graphics::Draw2DFragment::Draw, Graphics::DirectBlend::SourceOver))
       cmd.set_viewport(0_u32, [V::Viewport.new(width: width.to_f32, height: height.to_f32, max_depth: 1_f32)])
       cmd.set_scissor(0_u32, [area])
+      reset_2d_bindings
+      @bound_pipeline_2d = {Graphics::Draw2DFragment::Draw, Graphics::DirectBlend::SourceOver}
       output
     rescue error
       abort_render
       raise error
+    end
+
+    def set_scissor(left : Int32, top : Int32, right : Int32, bottom : Int32) : Nil
+      check
+      cmd = @active || raise Graphics::Error.new("No active render pass")
+      output = @active_output || raise Graphics::Error.new("No active render pass")
+      x0 = left.clamp(0, output.width)
+      y0 = top.clamp(0, output.height)
+      x1 = right.clamp(x0, output.width)
+      y1 = bottom.clamp(y0, output.height)
+      rect = V::Rect2D.new(offset: V::Offset2D.new(x: x0, y: y0), extent: V::Extent2D.new(width: (x1 - x0).to_u32, height: (y1 - y0).to_u32))
+      cmd.set_scissor(0_u32, [rect])
     end
 
     # Encodes one 2D draw. *uniforms* is the packed
@@ -369,12 +392,31 @@ module Garnet::Vulkan::Execution
     # *params* that stage's parameter block (`Graphics::Draw2DUniforms#params`;
     # empty for a stage without one, which leaves its binding unwritten).
     def draw(positions : Buffer, uvs : Buffer, indices : Buffer, count : UInt32, texture : Texture, uniforms : Bytes, sampler : Graphics::Sampler, mask : Texture? = nil, *, vertex_tint : Texture, blend = Graphics::DirectBlend::SourceOver,
-             fragment : Graphics::Draw2DStage = Graphics::Draw2DFragment::Draw, params : Bytes = Bytes.empty, aux : Texture? = nil)
+             fragment : Graphics::Draw2DStage = Graphics::Draw2DFragment::Draw, params : Bytes = Bytes.empty, aux : Texture? = nil, default_params : Bool = false)
       check
       cmd = @active || raise Graphics::Error.new("No active render pass")
       raise ArgumentError.new("Expected a #{Graphics::Shaders::Draw2D::Draw2D::SIZE}-byte Draw2D block") unless uniforms.size == Graphics::Shaders::Draw2D::Draw2D::SIZE
-      [positions, uvs, indices, texture].each { |resource| check_resource(resource) }
+      check_resource(positions)
+      check_resource(uvs)
+      check_resource(indices)
+      check_resource(texture)
+      check_resource(mask) if mask
+      check_resource(aux) if aux
       raise ArgumentError.new("Cannot sample the active render target") if @active_output.try(&.same?(texture))
+      set = allocate_2d_descriptor_set
+      writes = build_2d_descriptor_writes(set, texture, sampler, mask, vertex_tint, aux, uniforms, params, default_params)
+      pipeline_key = {fragment, blend}
+      unless pipeline_key == @bound_pipeline_2d
+        cmd.bind_pipeline(VK::PIPELINE_BIND_POINT_GRAPHICS, pipeline_2d(@active_format, fragment, blend))
+        @bound_pipeline_2d = pipeline_key
+      end
+      handle.update_descriptor_sets(writes, [] of V::CopyDescriptorSet)
+      cmd.bind_descriptor_sets(VK::PIPELINE_BIND_POINT_GRAPHICS, layout, 0_u32, [set], [] of UInt32)
+      bind_2d_geometry(cmd, positions, uvs, indices)
+      cmd.draw_indexed(count, 1_u32, 0_u32, 0, 0_u32)
+    end
+
+    private def allocate_2d_descriptor_set : V::DescriptorSet
       if @descriptors.empty? || @descriptor_used == 256
         size = V::DescriptorPoolSize.new(type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count: 1024_u32)
         @descriptors << handle.create_descriptor_pool(V::DescriptorPoolCreateInfo.new(max_sets: 256_u32, pool_sizes: [size, V::DescriptorPoolSize.new(type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptor_count: 512_u32)]))
@@ -382,36 +424,86 @@ module Garnet::Vulkan::Execution
       end
       set = handle.allocate_descriptor_sets(V::DescriptorSetAllocateInfo.new(descriptor_pool: @descriptors.last, set_layouts: [bindings])).first
       @descriptor_used += 1
+      set
+    end
+
+    private def build_2d_descriptor_writes(set : V::DescriptorSet, texture : Texture, sampler : Graphics::Sampler,
+                                           mask : Texture?, vertex_tint : Texture, aux : Texture?, uniforms : Bytes,
+                                           params : Bytes, default_params : Bool) : Array(V::WriteDescriptorSet)
       image = V::DescriptorImageInfo.new(sampler: sampler_2d(sampler), image_view: texture.view, image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
       write = V::WriteDescriptorSet.new(dst_set: set, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [image])
-      check_resource(mask) if mask
-      check_resource(aux) if aux
       coverage = V::DescriptorImageInfo.new(sampler: self.linear, image_view: (mask || texture).view, image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
       mask_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: 1_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [coverage])
-      buffer = allocate_buffer(uniforms.size.to_u64, VK::BUFFER_USAGE_UNIFORM_BUFFER_BIT, host: true)
-      @staging_2d << buffer
-      copy_host(buffer, uniforms, write: true)
+      draw_buf, draw_offset = stage_uniform_2d(uniforms)
       block_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: 2_u32, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-        buffer_info: [V::DescriptorBufferInfo.new(buffer: buffer.handle, range: uniforms.size.to_u64)])
+        buffer_info: [V::DescriptorBufferInfo.new(buffer: draw_buf, offset: draw_offset, range: uniforms.size.to_u64)])
       tint_info = V::DescriptorImageInfo.new(sampler: nearest, image_view: vertex_tint.view, image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
       tint_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: 3_u32, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [tint_info])
       aux_info = V::DescriptorImageInfo.new(sampler: nearest, image_view: (aux || texture).view, image_layout: VK::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
       aux_write = V::WriteDescriptorSet.new(dst_set: set, dst_binding: AUX_BINDING_2D, descriptor_type: VK::DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, image_info: [aux_info])
       writes = [write, mask_write, block_write, tint_write, aux_write]
       unless params.empty?
-        params_buffer = allocate_buffer(params.size.to_u64, VK::BUFFER_USAGE_UNIFORM_BUFFER_BIT, host: true)
-        @staging_2d << params_buffer
-        copy_host(params_buffer, params, write: true)
+        params_buf, params_offset = default_params ? {default_paint_buffer_2d.handle, 0_u64} : stage_uniform_2d(params)
         writes << V::WriteDescriptorSet.new(dst_set: set, dst_binding: PARAMS_BINDING_2D, descriptor_type: VK::DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-          buffer_info: [V::DescriptorBufferInfo.new(buffer: params_buffer.handle, range: params.size.to_u64)])
+          buffer_info: [V::DescriptorBufferInfo.new(buffer: params_buf, offset: params_offset, range: params.size.to_u64)])
       end
-      cmd.bind_pipeline(VK::PIPELINE_BIND_POINT_GRAPHICS, pipeline_2d(@active_format, fragment, blend))
-      handle.update_descriptor_sets(writes, [] of V::CopyDescriptorSet)
+      writes
+    end
 
-      cmd.bind_descriptor_sets(VK::PIPELINE_BIND_POINT_GRAPHICS, layout, 0_u32, [set], [] of UInt32)
-      cmd.bind_vertex_buffers(0_u32, [positions.handle, uvs.handle], [0_u64, 0_u64])
-      cmd.bind_index_buffer(indices.handle, 0_u64, VK::INDEX_TYPE_UINT32)
-      cmd.draw_indexed(count, 1_u32, 0_u32, 0, 0_u32)
+    private def bind_2d_geometry(cmd : V::CommandBuffer, positions : Buffer, uvs : Buffer, indices : Buffer) : Nil
+      unless positions.same?(@bound_positions_2d) && uvs.same?(@bound_uvs_2d)
+        cmd.bind_vertex_buffers(0_u32, [positions.handle, uvs.handle], [0_u64, 0_u64])
+        @bound_positions_2d = positions
+        @bound_uvs_2d = uvs
+      end
+      unless indices.same?(@bound_indices_2d)
+        cmd.bind_index_buffer(indices.handle, 0_u64, VK::INDEX_TYPE_UINT32)
+        @bound_indices_2d = indices
+      end
+    end
+
+    private def reset_2d_bindings : Nil
+      @bound_pipeline_2d = nil
+      @bound_positions_2d = nil
+      @bound_uvs_2d = nil
+      @bound_indices_2d = nil
+    end
+
+    private def stage_uniform_2d(bytes : Bytes) : Tuple(V::Buffer, UInt64)
+      align = {@properties.limits.min_uniform_buffer_offset_alignment, 16_u64}.max
+      aligned_size = ((bytes.size.to_u64 + align - 1) // align) * align
+      slab = @uniform_slab_2d
+      mapping = @uniform_slab_map_2d
+      if slab.nil? || mapping.nil? || @uniform_slab_pos_2d + aligned_size > slab.size
+        close_uniform_slab_2d
+        slab_size = {UNIFORM_SLAB_SIZE, aligned_size}.max
+        slab = allocate_buffer(slab_size, VK::BUFFER_USAGE_UNIFORM_BUFFER_BIT, host: true)
+        @staging_2d << slab
+        @uniform_slab_2d = slab
+        mapping = handle.map_memory(slab.memory, slab_size.to_i32)
+        @uniform_slab_map_2d = mapping
+        @uniform_slab_pos_2d = 0_u64
+      end
+      offset = @uniform_slab_pos_2d
+      mapping.write(bytes, offset.to_i32)
+      @uniform_slab_pos_2d = offset + aligned_size
+      {slab.handle, offset}
+    end
+
+    private def close_uniform_slab_2d : Nil
+      @uniform_slab_map_2d.try(&.close)
+      @uniform_slab_map_2d = nil
+      @uniform_slab_2d = nil
+      @uniform_slab_pos_2d = 0_u64
+    end
+
+    private def default_paint_buffer_2d : Buffer
+      @default_paint_2d ||= begin
+        zeros = Bytes.new(Graphics::Shaders::Draw2D::Draw2DPaint::SIZE, 0_u8)
+        buffer = allocate_buffer(zeros.size.to_u64, VK::BUFFER_USAGE_UNIFORM_BUFFER_BIT, host: true)
+        copy_host(buffer, zeros, write: true)
+        buffer
+      end
     end
 
     def end_render
@@ -419,6 +511,7 @@ module Garnet::Vulkan::Execution
       cmd = @active || raise Graphics::Error.new("No active render pass")
       cmd.end_render_pass
       finish_timed_2d(cmd)
+      close_uniform_slab_2d
       raw = [] of V::Resource
       if fb = @framebuffer
         raw << fb.as(V::Resource)
@@ -435,6 +528,8 @@ module Garnet::Vulkan::Execution
 
     def abort_render
       check
+      close_uniform_slab_2d
+      reset_2d_bindings
       @active = nil
       @framebuffer = nil
       @descriptors.clear
@@ -494,6 +589,8 @@ module Garnet::Vulkan::Execution
       @free_fences.each(&.release)
       @free_fences.clear
       abort_render
+      @default_paint_2d.try(&.release_now)
+      @default_paint_2d = nil
       close_surface
       close_3d
       stop_timing
