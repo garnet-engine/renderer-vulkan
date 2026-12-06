@@ -504,17 +504,20 @@ module Garnet::Vulkan::Execution
                 program : Graphics::Fragment3D?, flip_cull : Bool = false, samples : Int32 = 1,
                 debug : DebugMode3D = DebugMode3D::None,
                 *, probe_volume : Texture? = nil, cluster_data : Texture? = nil,
-                vertex : Graphics::Vertex3D? = nil, morph_targets : Texture? = nil) : Nil
+                vertex : Graphics::Vertex3D? = nil, morph_targets : Texture? = nil,
+                reflection_probe : Texture? = nil, cluster_grid : Texture? = nil,
+                instance_matrices : Bytes? = nil) : Nil
       draw = batch.draw
       material = draw.material
       layout = @layout_3d.not_nil!
       bindings = Graphics::Shaders::Mesh3D::BINDINGS
       set = handle.allocate_descriptor_sets(V::DescriptorSetAllocateInfo.new(descriptor_pool: descriptors,
         set_layouts: [@bindings_3d.not_nil!])).first
+      repeat_u = sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat))
       writes = [
         image_write_3d(set, bindings["base"], sampler_3d(material.sampler.for_levels(texture.levels)), texture.view),
         image_write_3d(set, bindings["shadowImage"], nearest, shadow.view),
-        image_write_3d(set, bindings["specularImage"], sampler_3d(Graphics::Sampler3D.new(wrap_u: :repeat)), specular.view),
+        image_write_3d(set, bindings["specularImage"], repeat_u, specular.view),
         image_write_3d(set, bindings["sceneDepthImage"], nearest, @scene_depth_3d.not_nil!.view,
           VK::IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL),
         buffer_write_3d(set, bindings["draw"], block, uniforms),
@@ -540,6 +543,14 @@ module Garnet::Vulkan::Execution
         writes << image_write_3d(set, bindings["morphTargetsImage"], nearest, mt.view)
         filled << bindings["morphTargetsImage"].to_u32
       end
+      if rp = reflection_probe
+        writes << image_write_3d(set, bindings["reflectionProbeImage"], repeat_u, rp.view)
+        filled << bindings["reflectionProbeImage"].to_u32
+      end
+      if cg = cluster_grid
+        writes << image_write_3d(set, bindings["clusterGridImage"], nearest, cg.view)
+        filled << bindings["clusterGridImage"].to_u32
+      end
       IMAGE_BINDINGS_3D.each do |binding|
         writes << image_write_3d(set, binding, sampler_3d(Graphics::Sampler3D.new), blank.view) unless filled.includes?(binding)
       end
@@ -558,7 +569,17 @@ module Garnet::Vulkan::Execution
       cmd.bind_descriptor_sets(VK::PIPELINE_BIND_POINT_GRAPHICS, layout, 0_u32, [set], [] of UInt32)
       zeros = @zero_vertices_3d || raise ArgumentError.new("Reserve zero vertices before drawing")
       raise ArgumentError.new("Zero vertex buffer is smaller than the mesh") if zeros.size < draw.mesh.vertex_count * 16
-      cmd.bind_vertex_buffers(0_u32, streams.map { |stream| (stream || zeros).handle }.to_a, Array.new(streams.size, 0_u64))
+      inst_handle = if inst_bytes = instance_matrices
+                      inst_buf = allocate_buffer(inst_bytes.size.to_u64, VK::BUFFER_USAGE_VERTEX_BUFFER_BIT, host: true)
+                      uniforms << inst_buf
+                      copy_host(inst_buf, inst_bytes, write: true)
+                      inst_buf.handle
+                    else
+                      zeros.handle
+                    end
+      vertex_handles = streams.map { |stream| (stream || zeros).handle }.to_a
+      vertex_handles << inst_handle
+      cmd.bind_vertex_buffers(0_u32, vertex_handles, Array.new(vertex_handles.size, 0_u64))
       cmd.bind_index_buffer(indices.handle, 0_u64, VK::INDEX_TYPE_UINT32)
       cmd.draw_indexed(draw.mesh.indices.size.to_u32, batch.size.to_u32, 0_u32, 0, 0_u32)
     end
@@ -763,7 +784,12 @@ module Garnet::Vulkan::Execution
       stages = [V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_VERTEX_BIT, module: vert_mod, name: vert_name),
                 V::PipelineShaderStageCreateInfo.new(stage: VK::SHADER_STAGE_FRAGMENT_BIT, module: fragment, name: entry)]
       va = VERTEX_FORMATS_3D.map_with_index { |format, i| V::VertexInputAttributeDescription.new(location: i.to_u32, binding: i.to_u32, format: format) }.to_a
+      4.times do |col|
+        va << V::VertexInputAttributeDescription.new(location: (10 + col).to_u32, binding: 10_u32,
+          format: VK::FORMAT_R32G32B32A32_SFLOAT, offset: (col * 16).to_u32)
+      end
       vb = VERTEX_STRIDES_3D.map_with_index { |stride, i| V::VertexInputBindingDescription.new(binding: i.to_u32, stride: stride) }.to_a
+      vb << V::VertexInputBindingDescription.new(binding: 10_u32, stride: 64_u32, input_rate: VK::VERTEX_INPUT_RATE_INSTANCE)
       input = V::PipelineVertexInputStateCreateInfo.new(vertex_binding_descriptions: vb, vertex_attribute_descriptions: va)
       assembly = V::PipelineInputAssemblyStateCreateInfo.new(topology: VK::PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
       viewport = V::PipelineViewportStateCreateInfo.new(viewport_count: 1_u32, scissor_count: 1_u32)
