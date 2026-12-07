@@ -18,11 +18,13 @@ module Garnet::Vulkan::Execution
       getter passes = [] of Tuple(String, Array(Tuple(Int32, Int32)))
       property used = 0
       property? pending = false
+      property anchor_cpu_ns : Int64 = 0_i64
 
       def clear : Nil
         @passes.clear
         @used = 0
         @pending = false
+        @anchor_cpu_ns = 0_i64
       end
     end
 
@@ -47,6 +49,7 @@ module Garnet::Vulkan::Execution
     def reserve(cmd : V::CommandBuffer, count : Int32) : Int32?
       slot = @slots[@current]
       return if slot.used + count > QUERIES
+      slot.anchor_cpu_ns = Crystal::System::Time.ticks.to_i64! if slot.used == 0
       first = @current * QUERIES + slot.used
       slot.used += count
       cmd.reset_query_pool(@pool, first.to_u32, count.to_u32)
@@ -104,9 +107,14 @@ module Garnet::Vulkan::Execution
       return if code == VK::NOT_READY
       V::Native.check(code, "vkGetQueryPoolResults")
       base = index * QUERIES
+      first_tick = ticks.empty? ? 0_u64 : ticks[0]
       slot.passes.map do |name, intervals|
         elapsed = intervals.sum(0_u64) { |start, finish| (ticks[finish - base] &- ticks[start - base]) & @mask }
-        Graphics::GPUPassTiming.new(name, elapsed.to_f64 * @period / 1_000_000.0)
+        start_ns = if slot.anchor_cpu_ns > 0 && (first_pair = intervals.first?)
+                     offset_ticks = (ticks[first_pair[0] - base] &- first_tick) & @mask
+                     slot.anchor_cpu_ns + (offset_ticks.to_f64 * @period).to_i64
+                   end
+        Graphics::GPUPassTiming.new(name, elapsed.to_f64 * @period / 1_000_000.0, start_ns: start_ns)
       end
     end
   end
