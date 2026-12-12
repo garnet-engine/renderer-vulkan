@@ -525,11 +525,17 @@ module Garnet::Vulkan
       image = source.open { |io| decoder.decode(io) }
       info = Graphics::ImageInfo.new(image.width, image.height, image.row_stride, image.color_space, image.alpha_mode)
       raise Content::ChangedSource.new("Decoded image metadata changed") unless info == resource.info
-      payload = image.pixels.to_a
-      bytes = Bytes.new(image.width * image.height * 4)
-      image.height.times do |y|
-        (image.width * 4).times { |x| bytes[y * image.width * 4 + x] = payload[y * image.row_stride + x] }
-      end
+      raw = image.bytes
+      row_bytes = image.width * 4
+      bytes = if image.row_stride == row_bytes
+                raw
+              else
+                packed = Bytes.new(row_bytes * image.height)
+                image.height.times do |y|
+                  packed[y * row_bytes, row_bytes].copy_from(raw[y * image.row_stride, row_bytes])
+                end
+                packed
+              end
       handle = @device.upload_texture(image.width, image.height, image.color_space.srgb?, bytes, resource.mip_levels)
       track(handle, info)
     end
