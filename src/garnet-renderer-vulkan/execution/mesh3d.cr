@@ -557,10 +557,7 @@ module Garnet::Vulkan::Execution
       parameters.try { |values| writes << buffer_write_3d(set, PARAMETER_BINDING_3D, values, uniforms) }
       handle.update_descriptor_sets(writes, [] of V::CopyDescriptorSet)
       alpha_key = material.alpha.translucent? ? material.alpha : Graphics::Alpha3D::Opaque
-      unless debug.none?
-        program = nil
-        vertex = nil
-      end
+      program = nil unless debug.none?
       key = {format, vertex, program, alpha_key, material.depth_write?, material.double_sided?, flip_cull, samples, debug}
       unless @pipelines_3d.has_key?(key)
         setup_pipelines_3d(@passes_3d[{format, samples}] ||= make_3d_pass(format, samples: samples), format, program, flip_cull, samples, debug, vertex: vertex)
